@@ -23,9 +23,7 @@ import { UtilsService } from '../services/utils.services';
 import { ReportDailyDTO } from '../dto/reportDaily';
 import { GetUserIdByEmailDTO } from '../dto/getUserIdByEmail';
 import { ChannelType, MezonClient } from 'mezon-sdk';
-import { PayoutApplication } from '../dto/payoutApplication';
 import { MezonClientService } from 'src/mezon/services/client.service';
-import { SendTokenToUser } from '../dto/sendTokenToUser';
 import { parseMarkDownText } from '../utils/helper';
 import { OpentalkService } from '../services/opentalk.services';
 import { GetTransactionsDTO } from '../dto/getTransactions';
@@ -85,8 +83,7 @@ export class KomubotrestService {
     return await this.dailyRepository
       .createQueryBuilder('daily')
       .where(
-        `"createdAt" BETWEEN ${
-          this.utilsService.getYesterdayDate() - 86400000
+        `"createdAt" BETWEEN ${this.utilsService.getYesterdayDate() - 86400000
         } AND ${this.utilsService.getYesterdayDate()}`,
       )
       .select('daily.email')
@@ -116,7 +113,7 @@ export class KomubotrestService {
         const result = await Promise.all(promises);
         return { result };
       }
-    } catch (error) {}
+    } catch (error) { }
   }
 
   async getInfoUserByEmail(getUserIdByEmailDTO: GetUserIdByEmailDTO) {
@@ -133,7 +130,13 @@ export class KomubotrestService {
     header,
     res,
   ) {
-    if (!header || header !== this.clientConfig.machleoChannelId) {
+    const expectedKey = this.clientConfig.komubotRestSecretKey;
+    if (
+      !expectedKey ||
+      expectedKey === 'undefined' ||
+      !header ||
+      header !== expectedKey
+    ) {
       res.status(403).send({ message: 'Missing secret key!' });
       return;
     }
@@ -497,157 +500,6 @@ export class KomubotrestService {
       .where('upload_file.file_type = :fileType', { fileType: FileType.NCC8 })
       .orderBy('upload_file.episode', 'DESC')
       .getOne();
-  }
-
-  async getTotalAmountBySessionIdAndAppId(
-    sessionId: string,
-    appId: string,
-  ): Promise<number> {
-    const result = await this.transactionRepository
-      .createQueryBuilder('transaction')
-      .select('SUM(transaction.amount)', 'total')
-      .where('transaction.sessionId = :sessionId', { sessionId })
-      .andWhere('transaction.appId = :appId', { appId })
-      .getRawOne();
-
-    return result?.total || 0;
-  }
-
-  async handlePayoutApplication(
-    payoutApplication: PayoutApplication,
-    apiKey: string,
-    appId: string,
-    res,
-  ) {
-    try {
-      if (!apiKey || !appId || !payoutApplication.sessionId) {
-        res
-          .status(400)
-          .send({ message: 'Missing apiKey, appId or sessionId!' });
-        return;
-      }
-      const app = await this.applicationRepository.findOne({
-        where: { id: appId },
-      });
-      if (!app || app?.apiKey !== apiKey) {
-        res.status(400).send({ message: 'Wrong apiKey or appId!' });
-        return;
-      }
-
-      const checkPayoutSession = await this.transactionRepository
-        .createQueryBuilder('transaction')
-        .where('transaction.senderId = :senderId', {
-          senderId: process.env.BOT_KOMU_ID,
-        })
-        .andWhere('transaction.sessionId LIKE :sessionId', {
-          sessionId: `${payoutApplication.sessionId}%`,
-        })
-        .andWhere('transaction.appId = :appId', { appId })
-        .getOne();
-      if (checkPayoutSession) {
-        res.status(400).send({ message: 'This session had been payout!' });
-        return;
-      }
-
-      const totalAmountBySessionId =
-        await this.getTotalAmountBySessionIdAndAppId(
-          payoutApplication.sessionId,
-          appId,
-        );
-      if (!totalAmountBySessionId) {
-        res
-          .status(400)
-          .send({ message: 'Not found transaction for this sessionId!' });
-        return;
-      }
-      const totalAmountReward = payoutApplication.userRewardedList.reduce(
-        (sum, item) => sum + item.amount,
-        0,
-      );
-      if (totalAmountReward > totalAmountBySessionId) {
-        res.status(400).send({
-          message:
-            'Total amount reward bigger than total amount in this session!',
-        });
-        return;
-      }
-
-      const senderIdWhiteList = (
-        await this.transactionRepository.find({
-          select: ['senderId'],
-          where: { sessionId: payoutApplication.sessionId },
-        })
-      ).map((transaction) => transaction.senderId);
-
-      const sendSuccessList = [];
-      const sendFailList = [];
-      await Promise.all(
-        payoutApplication.userRewardedList.map(async (item) => {
-          if (!senderIdWhiteList.includes(item.userId)) {
-            sendFailList.push(item.userId);
-            return;
-          }
-          console.log('send token user: ', item.userId, +item.amount);
-          const dataSendToken = {
-            sender_id: process.env.BOT_KOMU_ID,
-            sender_name: 'KOMU',
-            receiver_id: item.userId,
-            amount: +item.amount,
-            extra_attribute: (JSON.stringify({
-              appId,
-              sessionId: `${payoutApplication.sessionId}-${item.userId}`,
-            })) as any,
-          };
-          sendSuccessList.push(item.userId);
-          return this.client.sendToken(dataSendToken);
-        }),
-      );
-
-      res
-        .status(200)
-        .send({ message: 'Successfully!', sendSuccessList, sendFailList });
-    } catch (error) {
-      console.log('handlePayoutApplication api error', error);
-    }
-  }
-
-  async handleSendTokenToUser(
-    sendTokenToUser: SendTokenToUser,
-    apiKey: string,
-    res,
-  ) {
-    try {
-      console.log('sendTokenToUser', sendTokenToUser, apiKey);
-      if (apiKey !== process.env.SEND_TOKEN_X_SECRET_KEY) {
-        res.status(400).send({ message: 'Wrong api key!' });
-        return;
-      }
-      await Promise.all(
-        sendTokenToUser.userReceiverList.map(async (item) => {
-          const dataSendToken = {
-            sender_id: process.env.BOT_KOMU_ID,
-            sender_name: 'KOMU',
-            receiver_id: item.userId,
-            amount: +item.amount,
-            extra_attribute: (JSON.stringify({
-              appId: 'send_by_api',
-              sessionId: 'send_by_api',
-            })) as any,
-          };
-          try {
-            return this.client.sendToken(dataSendToken);
-          } catch (error) {
-            console.log('error send token api', error);
-            res.status(400).send({ message: 'Send fail!' });
-            return;
-          }
-        }),
-      );
-
-      res.status(200).send({ message: 'Sent token successfully!' });
-    } catch (error) {
-      console.log('handleSendTokenToUser api error', error);
-    }
   }
 
   async getAllOpentalkTime(time: string) {

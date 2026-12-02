@@ -73,6 +73,16 @@ export class UserStatusCommand extends CommandMessage {
       }
     }
 
+    if (!userQuery) {
+      return this.replyMessageGenerate(
+        {
+          messageContent: EUserStatusCommand.WRONG_EMAIL,
+          mk: [{ type: 'pre', s: 0, e: EUserStatusCommand.WRONG_EMAIL.length }],
+        },
+        message,
+      );
+    }
+
     const emailWithDomainUserQuery = userQuery.includes('@')
       ? userQuery
       : `${userQuery}@ncc.asia`;
@@ -95,9 +105,11 @@ export class UserStatusCommand extends CommandMessage {
         findUser?.clan_nick || findUser?.email || findUser?.username;
       const cleanUsername = username.replace(/@ncc\.asia$/i, '').toLowerCase();
       const url = `${this.clientConfig.user_status.api_url_userstatus}?emailAddress=${cleanUsername}@ncc.asia`;
+      console.log('url', url);
       const response = await this.axiosClientService.get(url);
 
       const getUserStatus = response.data;
+      console.log('getUserStatus', getUserStatus)
       if (!getUserStatus) return;
 
       messageContent =

@@ -31,6 +31,25 @@ export class RequestTaskW2Controller {
     @Body() userRequestDto,
     @Headers('x-secret-key') secretKey: string,
   ) {
+    const EXPECTED_SECRET_KEY = process.env.W2_TASK_X_SECRET_KEY;
+    if (
+      !EXPECTED_SECRET_KEY ||
+      !secretKey ||
+      secretKey !== EXPECTED_SECRET_KEY
+    ) {
+      throw new HttpException(
+        'Unauthorized: Invalid secret key.',
+        HttpStatus.UNAUTHORIZED,
+      );
+    }
+
+    if (!userRequestDto?.task?.Tasks?.Name || !userRequestDto?.task?.Input?.Request) {
+      throw new HttpException(
+        'Invalid request payload.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     let data = [];
     switch (userRequestDto.task.Tasks.Name) {
       case EPMTaskW2Type.CHANGE_OFFICE:
@@ -211,20 +230,18 @@ export class RequestTaskW2Controller {
         ];
         break;
       default:
-        throw new Error(`Unknown request type}`);
-    }
-
-    const EXPECTED_SECRET_KEY = process.env.W2_TASK_X_SECRET_KEY;
-    if (!secretKey || secretKey !== EXPECTED_SECRET_KEY) {
-      throw new HttpException(
-        'Unauthorized: Invalid secret key.',
-        HttpStatus.UNAUTHORIZED,
-      );
+        throw new HttpException(
+          `Unknown request type: ${userRequestDto.task.Tasks.Name}`,
+          HttpStatus.BAD_REQUEST,
+        );
     }
 
     const findUser = await this.userRepository.findOne({
       where: { username: userRequestDto.username, user_type: EUserType.MEZON },
     });
+    if (!findUser) {
+      throw new HttpException('User not found.', HttpStatus.NOT_FOUND);
+    }
 
     const requestFields = data.map((req) => ({
       name: req.name,

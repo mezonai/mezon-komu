@@ -8,6 +8,11 @@ import { EHolidayCommand } from './holiday.constants';
 
 @Command('holiday')
 export class HolidayCommand extends CommandMessage {
+  private readonly adminUserIds = [
+    '1827994776956309504',
+    '1779815181480628224',
+  ];
+
   constructor(
     @InjectRepository(Holiday)
     private holidayRepository: Repository<Holiday>,
@@ -29,6 +34,16 @@ export class HolidayCommand extends CommandMessage {
   }
 
   async execute(args: string[], message: ChannelMessage) {
+    if (!this.adminUserIds.includes(message.sender_id)) {
+      return this.replyMessageGenerate(
+        {
+          messageContent:
+            '❌You do not have permission to execute this command!',
+        },
+        message,
+      );
+    }
+
     if (!args[0] && !args[1] && !args[2]) {
       return this.replyMessageGenerate(
         {

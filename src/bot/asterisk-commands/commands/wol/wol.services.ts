@@ -23,6 +23,14 @@ export class WolCommandService {
     };
     const host = hosts[branch] || '172.16.10.1';
     const client = new net.Socket();
+    client.setTimeout(5000);
+    client.on('error', (err) => {
+      console.error('WoL pfsense socket error:', err);
+      client.destroy();
+    });
+    client.on('timeout', () => {
+      client.destroy();
+    });
     client.connect(
       {
         host: host,
@@ -32,7 +40,7 @@ export class WolCommandService {
         client.write(`${ipAddress} ${identity}`);
       },
     );
-    client.on('data', (data) => {
+    client.on('data', () => {
       client.end();
     });
   }

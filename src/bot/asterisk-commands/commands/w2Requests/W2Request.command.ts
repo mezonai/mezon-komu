@@ -19,7 +19,7 @@ import { getRandomColor } from 'src/bot/utils/helper';
 import axios from 'axios';
 const https = require('https');
 
-@Command('w2request')
+// @Command('w2request')
 export class W2RequestCommand extends CommandMessage {
   private client: MezonClient;
   constructor(
@@ -34,71 +34,71 @@ export class W2RequestCommand extends CommandMessage {
   }
 
   async execute(args: string[], message: ChannelMessage) {
-    const typeRequest = args[0];    
+    const typeRequest = args[0];
     if (!typeRequest) return;
-    
+
     const typeRequestDayEnum = ERequestW2Type[typeRequest.toUpperCase() as keyof typeof ERequestW2Type];
     if (!typeRequestDayEnum) return;
-    if (typeRequestDayEnum === ERequestW2Type.HELP){
+    if (typeRequestDayEnum === ERequestW2Type.HELP) {
+      return this.replyMessageGenerate(
+        {
+          messageContent: ERequestW2Type.HELP,
+          mk: [{ type: 'pre', s: 0, e: ERequestW2Type.HELP.length }],
+        },
+        message,
+      );
+    }
+
+    const baseUrl = process.env.W2_REQUEST_API_BASE_URL;
+    let keyword = '';
+    switch (typeRequestDayEnum) {
+      case ERequestW2Type.CHANGEOFFICE:
+        keyword = 'changeofficerequest';
+        break;
+      case ERequestW2Type.DEVICE:
+        keyword = 'devicerequest';
+        break;
+      case ERequestW2Type.OFFICEEQUIPMENT:
+        keyword = 'officeequipmentrequest';
+        break;
+      case ERequestW2Type.PROBATIONARYCONFIRMATION:
+        keyword = 'probationaryconfirmationrequest';
+        break;
+      case ERequestW2Type.WFH:
+        keyword = 'wfhrequest';
+        break;
+      default:
         return this.replyMessageGenerate(
           {
-            messageContent: ERequestW2Type.HELP,
-            mk: [{ type: 'pre', s: 0, e: ERequestW2Type.HELP.length }],
+            messageContent: 'Invalid command type',
+            mk: [{ type: 'pre', s: 0, e: 'Invalid command type'.length }],
           },
           message,
         );
-      }
-    
-    const baseUrl = process.env.W2_REQUEST_API_BASE_URL;    
-      let keyword = '';
-      switch (typeRequestDayEnum) {
-        case ERequestW2Type.CHANGEOFFICE:
-          keyword = 'changeofficerequest';
-          break;
-        case ERequestW2Type.DEVICE:
-          keyword = 'devicerequest';
-          break;
-        case ERequestW2Type.OFFICEEQUIPMENT:
-          keyword = 'officeequipmentrequest';
-          break;
-        case ERequestW2Type.PROBATIONARYCONFIRMATION:
-            keyword = 'probationaryconfirmationrequest';
-            break;
-        case ERequestW2Type.WFH:
-            keyword = 'wfhrequest';
-          break;
-        default:
-          return this.replyMessageGenerate(
-            {
-              messageContent: 'Invalid command type',
-              mk: [{ type: 'pre', s: 0, e: 'Invalid command type'.length }],
-            },
-            message,
-          );
-      }      
+    }
     const body = {
       keyword: keyword,
       email: `${message.username}@ncc.asia`,
     };
     let data;
-    const agent = new https.Agent({  
-        rejectUnauthorized: false
-      });
-      
-      try {
-        data = await axios.post(
-          `${baseUrl}/list-property-definitions-by-command`,
-          body,
-          {
-            headers: {
-              'x-secret-key': process.env.W2_REQUEST_X_SECRET_KEY,
-            },
-            httpsAgent: agent,
+    const agent = new https.Agent({
+      rejectUnauthorized: false
+    });
+
+    try {
+      data = await axios.post(
+        `${baseUrl}/list-property-definitions-by-command`,
+        body,
+        {
+          headers: {
+            'x-secret-key': process.env.W2_REQUEST_X_SECRET_KEY,
           },
-        );
-      } catch (error) {
-        console.error('Error sending form data:', error);
-      }
+          httpsAgent: agent,
+        },
+      );
+    } catch (error) {
+      console.error('Error sending form data:', error);
+    }
 
     function convertToObject(input) {
       if (Array.isArray(input)) {
@@ -168,7 +168,7 @@ export class W2RequestCommand extends CommandMessage {
         components,
       },
       message,
-    );    
+    );
     const response = await this.clientService.sendMessage(dataSend);
     const dataInsert = new W2Request();
     dataInsert.messageId = response.message_id;

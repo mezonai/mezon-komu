@@ -36,7 +36,7 @@ export class RequestAbsenceDayCommand extends CommandMessage {
     const typeRequestDayEnum = ERequestAbsenceDayType[typeRequest.toUpperCase() as keyof typeof ERequestAbsenceDayType];
     if (!typeRequestDayEnum) return;
 
-    if (typeRequestDayEnum === ERequestAbsenceDayType.HELP){
+    if (typeRequestDayEnum === ERequestAbsenceDayType.HELP) {
       return this.replyMessageGenerate(
         {
           messageContent: ERequestAbsenceDayType.HELP,

@@ -14,6 +14,10 @@ import {
   StreamableFile,
   Param,
   Query,
+  UseGuards,
+  CanActivate,
+  ExecutionContext,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { GetUserIdByUsernameDTO } from '../dto/getUserIdByUsername';
 import { KomubotrestService } from './komubot-rest.service';
@@ -43,10 +47,8 @@ import { ReportDailyService } from '../asterisk-commands/commands/report/reportD
 import { ReportWFHService } from '../utils/report-wfh.serivce';
 import { ReportDailyDTO } from '../dto/reportDaily';
 import { GetUserIdByEmailDTO } from '../dto/getUserIdByEmail';
-import { PayoutApplication } from '../dto/payoutApplication';
 import moment from 'moment';
 import { ReportTrackerService } from '../services/reportTracker.sevicer';
-import { SendTokenToUser } from '../dto/sendTokenToUser';
 import { GetTransactionsDTO } from '../dto/getTransactions';
 import {
   ETimeSheetTaskName,
@@ -57,6 +59,29 @@ import {
   checkTimeNotWFH,
   checkTimeSheet,
 } from '../asterisk-commands/commands/daily/daily.functions';
+
+@Injectable()
+class KomubotSecretKeyGuard implements CanActivate {
+  constructor(private readonly clientConfigService: ClientConfigService) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const req = context.switchToHttp().getRequest<Request>();
+    const secretKey = req.headers['x-secret-key'];
+    const expectedKey = this.clientConfigService.komubotRestSecretKey;
+
+    if (
+      !expectedKey ||
+      expectedKey === 'undefined' ||
+      typeof secretKey !== 'string' ||
+      !secretKey ||
+      secretKey !== expectedKey
+    ) {
+      throw new UnauthorizedException('Unauthorized: Invalid secret key.');
+    }
+
+    return true;
+  }
+}
 
 @ApiTags('Komu')
 @Controller()
@@ -331,6 +356,7 @@ export class KomubotrestController {
   }
 
   @Post('/uploadFile')
+  @UseGuards(KomubotSecretKeyGuard)
   @UseInterceptors(
     FileInterceptor('file', {
       storage: diskStorage({
@@ -513,38 +539,6 @@ export class KomubotrestController {
       console.error('getNcc8Episode error', error);
       res.status(500).send({ message: 'Server error' });
     }
-  }
-
-  @Post('/payoutApplication')
-  async handlePayoutApplication(
-    @Body() payoutApplication: PayoutApplication,
-    @Headers('apiKey') apiKey,
-    @Headers('appId') appId,
-    @Res() res: Response,
-  ) {
-    console.log('--------------------------------');
-    console.log('payoutApplication', payoutApplication);
-    console.log('apiKey', apiKey);
-    console.log('appId', appId);
-    return this.komubotrestService.handlePayoutApplication(
-      payoutApplication,
-      apiKey,
-      appId,
-      res,
-    );
-  }
-
-  @Post('/sendTokenToUser')
-  async handlesendTokenToUser(
-    @Body() sendTokenToUser: SendTokenToUser,
-    @Headers('X-Secret-Key') apiKey,
-    @Res() res: Response,
-  ) {
-    return this.komubotrestService.handleSendTokenToUser(
-      sendTokenToUser,
-      apiKey,
-      res,
-    );
   }
 
   @Get('/getAllOpentalkTime')
