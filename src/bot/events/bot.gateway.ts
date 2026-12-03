@@ -47,7 +47,6 @@ export class BotGateway {
 
   initEvent() {
     this.client.onWebrtcSignalingFwd((data) => {
-      console.log('handlewebrtcsignalingfwd', data);
     });
 
     this.client.onTokenSend((data: TokenSentEvent) => {
