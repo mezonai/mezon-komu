@@ -14,6 +14,11 @@ import { getRandomColor } from 'src/bot/utils/helper';
 // TODO: canot get user data from MEZON
 @Command('userinfo')
 export class UserInfoCommand extends CommandMessage {
+  private readonly adminUserIds = [
+    '1827994776956309504',
+    '1779815181480628224',
+  ];
+
   constructor(
     private readonly clientConfigService: ClientConfigService,
     private readonly axiosClientService: AxiosClientService,
@@ -75,6 +80,16 @@ export class UserInfoCommand extends CommandMessage {
       }
     }
 
+    if (!userQuery) {
+      return this.replyMessageGenerate(
+        {
+          messageContent: EUserError.INVALID_USER,
+          mk: [{ type: 'pre', s: 0, e: EUserError.INVALID_USER.length }],
+        },
+        message,
+      );
+    }
+
     const emailWithDomainUserQuery = userQuery.includes('@')
       ? userQuery
       : `${userQuery}@ncc.asia`;
@@ -110,7 +125,8 @@ export class UserInfoCommand extends CommandMessage {
       clanProfile?.clan_nick ||
       findUser.clan_nick ||
       findUser.email ||
-      findUser.username;
+      findUser.username ||
+      '';
 
     const cleanUsername = username.replace(/@ncc\.asia$/i, '').toLowerCase();
     const email = cleanUsername + '@ncc.asia';
@@ -118,7 +134,7 @@ export class UserInfoCommand extends CommandMessage {
     const httpsAgent = this.clientConfigService.https;
     const headers = { 'X-Secret-Key': wikiApiKeySecret };
 
-    const [userData, pmData] = await Promise.all([
+    const [userResult, pmResult] = await Promise.allSettled([
       this.axiosClientService.get(`${wiki.api_url}${email}`, {
         httpsAgent,
         headers,
@@ -128,14 +144,51 @@ export class UserInfoCommand extends CommandMessage {
       }),
     ]);
 
+    const formatApiError = (reason: any) => {
+      const status = reason?.response?.status ?? 'unknown';
+      const msg =
+        reason?.response?.data?.error?.message ||
+        reason?.response?.data?.message ||
+        reason?.message ||
+        'Unknown error';
+      return `status: ${status} - ${msg}`;
+    };
+
+    const userData =
+      userResult.status === 'fulfilled' ? userResult.value : null;
+    const pmData = pmResult.status === 'fulfilled' ? pmResult.value : null;
+    const apiErrors = [
+      userResult.status === 'rejected'
+        ? `Employee API (${formatApiError(userResult.reason)})`
+        : null,
+      pmResult.status === 'rejected'
+        ? `Project API (${formatApiError(pmResult.reason)})`
+        : null,
+    ].filter(Boolean);
+
+    const isAdmin =
+      this.adminUserIds.includes(message.sender_id) ||
+      (!!this.clientConfigService.komubotrestAdminId &&
+        message.sender_id === this.clientConfigService.komubotrestAdminId);
     const projectData = pmData?.data?.result?.[0];
-    const projectInfo = project
+    const projectInfo = projectData
       ? `${projectData?.projectName} (${projectData?.projectCode}) - PM ${projectData?.pm?.fullName || 'Unknown'}`
       : '';
+    const showApiError = isAdmin && apiErrors.length > 0;
+    const projectFieldValue = [
+      projectData
+        ? projectInfo
+        : !showApiError
+          ? '(no information)'
+          : null,
+      showApiError ? `(error api: ${apiErrors.join(' | ')})` : null,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
-    const accountCreatedAt = moment(
-      parseInt(findUser.createdAt.toString()),
-    ).utcOffset(420);
+    const accountCreatedAt = findUser.createdAt
+      ? moment(parseInt(findUser.createdAt.toString())).utcOffset(420)
+      : null;
 
     const phoneNumber =
       (userData as any)?.data?.result?.phoneNumber ?? '(no information)';
@@ -174,7 +227,11 @@ export class UserInfoCommand extends CommandMessage {
           },
           {
             name: `• Account creation`,
-            value: `  ${accountCreatedAt.format('HH:mm DD-MM-YYYY')} (${accountCreatedAt.fromNow()})`,
+            value: `  ${
+              accountCreatedAt
+                ? `${accountCreatedAt.format('HH:mm DD-MM-YYYY')} (${accountCreatedAt.fromNow()})`
+                : '(no information)'
+            }`,
           },
           {
             name: `• Phone`,
@@ -182,7 +239,7 @@ export class UserInfoCommand extends CommandMessage {
           },
           {
             name: `• Project`,
-            value: `  ${projectData ? projectInfo : '(no information)'}`,
+            value: `  ${projectFieldValue}`,
           },
         ],
         timestamp: new Date().toISOString(),

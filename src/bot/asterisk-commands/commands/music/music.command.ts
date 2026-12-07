@@ -5,7 +5,7 @@ import { MezonClientService } from 'src/mezon/services/client.service';
 
 import { MusicService } from 'src/bot/services/music.services';
 
-@Command('music')
+// @Command('music')
 export class MusicCommand extends CommandMessage {
   private client: MezonClient;
 
@@ -14,7 +14,7 @@ export class MusicCommand extends CommandMessage {
     private musicService: MusicService,
   ) {
     super();
-    this.client = this.clientService.getClient();
+    // this.client = this.clientService.getClient();
   }
 
   async execute(args: string[], message: ChannelMessage) {
