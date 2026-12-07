@@ -130,9 +130,12 @@ export class UserInfoCommand extends CommandMessage {
 
     const cleanUsername = username.replace(/@ncc\.asia$/i, '').toLowerCase();
     const email = cleanUsername + '@ncc.asia';
-    const { wiki, project, wikiApiKeySecret } = this.clientConfigService;
+    const { wiki, project, projectApiSecretCode } = this.clientConfigService;
     const httpsAgent = this.clientConfigService.https;
-    const headers = { 'X-Secret-Key': wikiApiKeySecret };
+    const headers = {
+      securityCode: projectApiSecretCode,
+      'X-Secret-Key': projectApiSecretCode,
+    };
 
     const [userResult, pmResult] = await Promise.allSettled([
       this.axiosClientService.get(`${wiki.api_url}${email}`, {

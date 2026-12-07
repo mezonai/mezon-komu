@@ -196,6 +196,10 @@ export class ClientConfigService {
       'WIKI_API_KEY_SECRET',
     )}`;
 
+    this.projectApiSecretCode =
+      configService.get<string>('PROJECT_API_SECRET_CODE') ||
+      this.wikiApiKeySecret;
+
     this.workoutChannelId = `${configService.get<string>(
       'KOMUBOTREST_WORKOUT_CHANNEL_ID',
     )}`;
@@ -470,6 +474,8 @@ export class ClientConfigService {
   workoutChannelId: string;
 
   wikiApiKeySecret: string;
+
+  projectApiSecretCode: string;
 
   imsKeySecret: string;
 
