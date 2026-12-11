@@ -99,7 +99,9 @@ export class QuizService {
       const user = await client.users.fetch(userId);
       if (!user?.dmChannelId) return;
       const q = await this.randomQuiz(userInput, roleSelect);
-      if (!q) return;
+      if (!q || !q.title || !Array.isArray(q.options) || q.options.length === 0) {
+        return;
+      }
 
       let { mess, components, embed } = this.generateQuestion(
         q,
@@ -115,12 +117,12 @@ export class QuizService {
         embed,
       );
 
-      if (sendMess) {
+      if (sendMess?.message_id) {
         await this.saveQuestion(
           userId,
           q.id,
           sendMess.message_id,
-          user.dmChannelId,
+          sendMess.channel_id || user.dmChannelId,
         );
       }
     } catch (error) {

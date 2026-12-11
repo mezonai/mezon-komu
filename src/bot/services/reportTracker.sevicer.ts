@@ -573,6 +573,13 @@ export class ReportTrackerService {
       .second(0)
       .millisecond(0)
       .valueOf();
+    const reportCloseTime = reportDate
+      .clone()
+      .hour(12)
+      .minute(15)
+      .second(0)
+      .millisecond(0)
+      .valueOf();
 
     //get user wfh id
     const wfhResult = await this.timeSheetService.findWFHUser(
@@ -612,16 +619,15 @@ export class ReportTrackerService {
     >();
 
     for (const session of findUserTracker) {
-      if (
-        !session.userId ||
-        session.leaveAt === null ||
-        session.leaveAt === undefined
-      ) {
+      if (!session.userId) {
         continue;
       }
 
       const joinAt = Number(session.joinAt);
-      const leaveAt = Number(session.leaveAt);
+      const leaveAt =
+        session.leaveAt !== null && session.leaveAt !== undefined
+          ? Number(session.leaveAt)
+          : Math.min(Date.now(), reportCloseTime);
       if (!Number.isFinite(joinAt) || !Number.isFinite(leaveAt)) continue;
 
       const timeSpent = Math.max(0, leaveAt - joinAt);

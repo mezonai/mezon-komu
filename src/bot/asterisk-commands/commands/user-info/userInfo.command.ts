@@ -144,6 +144,7 @@ export class UserInfoCommand extends CommandMessage {
       }),
       this.axiosClientService.get(`${project.getPMOfUser}?email=${email}`, {
         httpsAgent,
+        headers
       }),
     ]);
 
@@ -230,11 +231,10 @@ export class UserInfoCommand extends CommandMessage {
           },
           {
             name: `• Account creation`,
-            value: `  ${
-              accountCreatedAt
+            value: `  ${accountCreatedAt
                 ? `${accountCreatedAt.format('HH:mm DD-MM-YYYY')} (${accountCreatedAt.fromNow()})`
                 : '(no information)'
-            }`,
+              }`,
           },
           {
             name: `• Phone`,

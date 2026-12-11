@@ -248,7 +248,7 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
           botPing: false,
         },
       );
-      const userQuiz = await this.userQuizRepository
+      let userQuiz = await this.userQuizRepository
         .createQueryBuilder()
         .where('"channel_id" = :channel_id', {
           channel_id: channelDmId,
@@ -258,12 +258,42 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
         })
         .select('*')
         .getRawOne();
+      if (!userQuiz) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        userQuiz = await this.userQuizRepository
+          .createQueryBuilder()
+          .where('"channel_id" = :channel_id', {
+            channel_id: channelDmId,
+          })
+          .andWhere('"message_id" = :mess_id', {
+            mess_id: data.message_id,
+          })
+          .select('*')
+          .getRawOne();
+      }
+      if (!userQuiz?.['quizId']) {
+        console.warn(
+          '[handleAnswerQuestionWFH] userQuiz not found:',
+          channelDmId,
+          data.message_id,
+        );
+        this.processingQuizMessages.delete(quizKey);
+        return;
+      }
       let mess = '';
       const question = await this.quizRepository
         .createQueryBuilder()
-        .where('id = :quizId', { quizId: userQuiz?.['quizId'] })
+        .where('id = :quizId', { quizId: userQuiz['quizId'] })
         .select('*')
         .getRawOne();
+      if (!question || !question.title || !Array.isArray(question.options)) {
+        console.warn(
+          '[handleAnswerQuestionWFH] question not found or invalid:',
+          userQuiz['quizId'],
+        );
+        this.processingQuizMessages.delete(quizKey);
+        return;
+      }
       const messOptions = {};
       if (userQuiz?.['answer']) {
         mess = `Bạn đã trả lời câu hỏi này rồi`;

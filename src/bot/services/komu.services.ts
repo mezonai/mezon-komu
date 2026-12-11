@@ -85,15 +85,19 @@ export class KomuService {
         }
       }
 
-      await this.userRepository
-        .createQueryBuilder()
-        .update(User)
-        .set({
-          last_bot_message_id: userdb.last_bot_message_id,
-          botPing: userdb.botPing,
-        })
-        .where(`"userId" = :userId`, { userId: userdb.userId })
-        .execute();
+      try {
+        await this.userRepository
+          .createQueryBuilder()
+          .update(User)
+          .set({
+            last_bot_message_id: userdb.last_bot_message_id,
+            botPing: userdb.botPing,
+          })
+          .where(`"userId" = :userId`, { userId: userdb.userId })
+          .execute();
+      } catch (updateError) {
+        console.log('error update user after sendDM', updateError, userId);
+      }
       return sent;
     } catch (error) {
       return null;

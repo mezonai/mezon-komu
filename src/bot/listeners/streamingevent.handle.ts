@@ -4,15 +4,12 @@ import { OnEvent } from '@nestjs/event-emitter';
 import { Events, StreamingJoinedEvent, StreamingLeavedEvent } from 'mezon-sdk';
 import { BaseHandleEvent } from './base.handle';
 import { MezonClientService } from 'src/mezon/services/client.service';
-import { MezonTrackerStreaming, User } from '../models';
+import { MezonTrackerStreaming } from '../models';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, Repository } from 'typeorm';
+import { IsNull, LessThan, MoreThanOrEqual, Repository } from 'typeorm';
 import { Cron } from '@nestjs/schedule';
-import { TimeSheetService } from '../services/timesheet.services';
-import { getUserNameByEmail } from '../utils/helper';
-import { EUserType } from '../constants/configs';
+import moment from 'moment-timezone';
 import { Ncc8ScheduleConfigService } from '../services/ncc8ScheduleConfig.service';
-import { nccProfileMatchesListSql } from '../utils/user-clan-profile';
 
 @Injectable()
 export class StreamingEvent extends BaseHandleEvent {
@@ -20,9 +17,6 @@ export class StreamingEvent extends BaseHandleEvent {
     clientService: MezonClientService,
     @InjectRepository(MezonTrackerStreaming)
     private mezonTrackerStreamingRepository: Repository<MezonTrackerStreaming>,
-    @InjectRepository(User)
-    private userRepository: Repository<User>,
-    private timeSheetService: TimeSheetService,
     private ncc8ScheduleConfigService: Ncc8ScheduleConfigService,
   ) {
     super(clientService);
@@ -63,48 +57,41 @@ export class StreamingEvent extends BaseHandleEvent {
       const dateNow = Date.now();
 
       if (this.isOutsideTimeRangeNcc8(dateNow)) return; //check time ncc8
-      const wfhResult = await this.timeSheetService.findWFHUser();
-      const wfhUserEmail = wfhResult
-        .filter((item) => ['Morning', 'Fullday'].includes(item.dateTypeName))
-        .map((item) => {
-          return getUserNameByEmail(item.emailAddress);
-        });
 
-      const findUserWfh = wfhUserEmail.length
-        ? await this.userRepository
-            .createQueryBuilder('user')
-            .leftJoin(
-              'komu_user_clan_profile',
-              'ncc_profile',
-              'ncc_profile."userId" = "user"."userId" AND ncc_profile.clan_id = :nccClanId',
-            )
-            .where(nccProfileMatchesListSql('wfhUserEmail'))
-            .andWhere('"user".user_type = :userType')
-            .setParameters({
-              nccClanId: process.env.KOMUBOTREST_CLAN_NCC_ID,
-              wfhUserEmail,
-              userType: EUserType.MEZON,
-            })
-            .getMany()
-        : [];
-      const userIdList = findUserWfh.map((user) => user.userId);
+      const startOfToday = moment
+        .tz(dateNow, 'Asia/Ho_Chi_Minh')
+        .startOf('day')
+        .valueOf();
 
-      try {
-        const user = await this.client.users.fetch(data.user_id);
-        await user?.sendDM({
-          t: "🎉 Joining NCC8 successfully. Let's chill with NCC8!",
-        });
-      } catch (dmError) {
-        console.warn('handleJoinNCC8 sendDM failed:', dmError);
+      const staleSessions = await this.mezonTrackerStreamingRepository.find({
+        where: {
+          userId: data.user_id,
+          channelId: data.streaming_channel_id,
+          leaveAt: IsNull(),
+          joinAt: LessThan(startOfToday),
+        },
+      });
+      if (staleSessions.length) {
+        for (const stale of staleSessions) {
+          const staleJoinAt = Number(stale.joinAt);
+          const staleCloseAt = moment
+            .tz(staleJoinAt, 'Asia/Ho_Chi_Minh')
+            .hour(12)
+            .minute(15)
+            .second(0)
+            .millisecond(0)
+            .valueOf();
+          stale.leaveAt = Math.max(staleJoinAt, staleCloseAt);
+        }
+        await this.mezonTrackerStreamingRepository.save(staleSessions);
       }
-
-      if (!userIdList.includes(data.user_id)) return; // check user wfh
 
       const existing = await this.mezonTrackerStreamingRepository.findOne({
         where: {
           userId: data.user_id,
           channelId: data.streaming_channel_id,
           leaveAt: IsNull(),
+          joinAt: MoreThanOrEqual(startOfToday),
         },
       });
 
@@ -122,6 +109,15 @@ export class StreamingEvent extends BaseHandleEvent {
       } else {
         console.log(`User ${data.user_id} đã trong một session chưa đóng.`);
       }
+
+      try {
+        const user = await this.client.users.fetch(data.user_id);
+        await user?.sendDM({
+          t: "🎉 Joining NCC8 successfully. Let's chill with NCC8!",
+        });
+      } catch (dmError) {
+        console.warn('handleJoinNCC8 sendDM failed:', dmError);
+      }
     } catch (error) {
       console.error('handleJoinNCC8 error:', error);
     }
@@ -138,11 +134,17 @@ export class StreamingEvent extends BaseHandleEvent {
     try {
       const dateNow = Date.now();
 
+      const startOfToday = moment
+        .tz(dateNow, 'Asia/Ho_Chi_Minh')
+        .startOf('day')
+        .valueOf();
+
       const existing = await this.mezonTrackerStreamingRepository.findOne({
         where: {
           userId: data.streaming_user_id,
           channelId: data.streaming_channel_id,
           leaveAt: IsNull(),
+          joinAt: MoreThanOrEqual(startOfToday),
         },
         order: { joinAt: 'DESC' },
       });
