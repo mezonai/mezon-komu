@@ -11,6 +11,7 @@ export class NCC8Service implements OnModuleDestroy {
   private readonly logger = new Logger(NCC8Service.name);
   private worker?: ChildProcess;
   private currentCleanUrl?: string;
+  private encoder?: { worker: ChildProcess; cleanUrl: string };
   private operation: Promise<void> = Promise.resolve();
 
   constructor(private clientService: MezonClientService) {
@@ -18,8 +19,9 @@ export class NCC8Service implements OnModuleDestroy {
     ffmpeg.setFfprobePath(process.env.FFPROBE_PATH || '/usr/bin/ffprobe');
   }
 
-  onModuleDestroy(): Promise<void> {
-    return this.stopCurrentPublisher();
+  async onModuleDestroy(): Promise<void> {
+    await this.stopEncoder();
+    await this.stopCurrentPublisher();
   }
 
   playNcc8(fileUrl: string, originChannelId?: string): Promise<void> {
@@ -38,36 +40,11 @@ export class NCC8Service implements OnModuleDestroy {
         await this.stopCurrentPublisher();
       }
 
-      let playUrl = fileUrl;
-      if (cleanUrl.includes('cdn.mezon.')) {
-        let fileChannelId = originChannelId;
-        if (!fileChannelId) {
-          try {
-            const parts = new URL(cleanUrl).pathname.split('/').filter(Boolean);
-            if (parts.length >= 2 && /^\d+$/.test(parts[1])) {
-              fileChannelId = parts[1];
-            }
-          } catch {}
-        }
-        if (!fileChannelId) {
-          fileChannelId = channelId;
-        }
-
-        try {
-          const cdnSig = await this.clientService.getClient().generateCDNSignature({
-            channel_id: fileChannelId,
-          });
-          if (cdnSig?.signature) {
-            const sig = cdnSig.signature.startsWith('?')
-              ? cdnSig.signature.slice(1)
-              : cdnSig.signature;
-            playUrl = `${cleanUrl}?${sig}`;
-            this.logger.log(`[NCC8Service] Generated fresh CDN signature for fileChannelId ${fileChannelId}`);
-          }
-        } catch (sigErr) {
-          this.logger.error('[NCC8Service] Failed to generate CDN signature for NCC8 playback:', sigErr);
-        }
+      if (this.encoder?.cleanUrl === cleanUrl) {
+        await this.stopEncoder();
       }
+
+      const playUrl = await this.signPlayUrl(fileUrl, originChannelId);
 
       // Prepare new FFmpeg/stream pipeline in an isolated worker process while old track keeps playing
       this.logger.log(`[NCC8Service] Opening real-time stream in worker from URL ${cleanUrl}...`);
@@ -161,6 +138,84 @@ export class NCC8Service implements OnModuleDestroy {
         throw error;
       }
     });
+  }
+
+  encodeAhead(fileUrl: string, originChannelId?: string): Promise<void> {
+    return this.enqueue(async () => {
+      const cleanUrl = fileUrl.split('?')[0];
+      if (
+        this.currentCleanUrl === cleanUrl ||
+        this.encoder?.cleanUrl === cleanUrl
+      ) {
+        return;
+      }
+      await this.stopEncoder();
+      const playUrl = await this.signPlayUrl(fileUrl, originChannelId);
+      const worker = this.spawnWorker();
+      this.encoder = { worker, cleanUrl };
+      worker.once('exit', (code) => {
+        if (this.encoder?.worker === worker) {
+          this.encoder = undefined;
+        }
+        this.logger.log(
+          `[NCC8Service] Encoding ahead of ${cleanUrl} ended with code ${code}.`,
+        );
+      });
+      worker.send({ type: 'encode', playUrl } satisfies WorkerCommand);
+    });
+  }
+
+  private async stopEncoder(): Promise<void> {
+    const encoder = this.encoder;
+    this.encoder = undefined;
+    if (encoder) {
+      await this.terminateWorker(encoder.worker);
+    }
+  }
+
+  private async signPlayUrl(
+    fileUrl: string,
+    originChannelId?: string,
+  ): Promise<string> {
+    const cleanUrl = fileUrl.split('?')[0];
+    let playUrl = fileUrl;
+    if (cleanUrl.includes('cdn.mezon.')) {
+      let fileChannelId = originChannelId;
+      if (!fileChannelId) {
+        try {
+          const parts = new URL(cleanUrl).pathname.split('/').filter(Boolean);
+          if (parts.length >= 2 && /^\d+$/.test(parts[1])) {
+            fileChannelId = parts[1];
+          }
+        } catch {}
+      }
+      if (!fileChannelId) {
+        fileChannelId = process.env.MEZON_NCC8_CHANNEL_ID;
+      }
+
+      try {
+        const cdnSig = await this.clientService
+          .getClient()
+          .generateCDNSignature({
+            channel_id: fileChannelId,
+          });
+        if (cdnSig?.signature) {
+          const sig = cdnSig.signature.startsWith('?')
+            ? cdnSig.signature.slice(1)
+            : cdnSig.signature;
+          playUrl = `${cleanUrl}?${sig}`;
+          this.logger.log(
+            `[NCC8Service] Generated fresh CDN signature for fileChannelId ${fileChannelId}`,
+          );
+        }
+      } catch (sigErr) {
+        this.logger.error(
+          '[NCC8Service] Failed to generate CDN signature for NCC8 playback:',
+          sigErr,
+        );
+      }
+    }
+    return playUrl;
   }
 
   stopNcc8(): Promise<void> {

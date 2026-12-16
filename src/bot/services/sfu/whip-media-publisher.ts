@@ -19,7 +19,8 @@ const VIDEO_CLOCK_RATE = 90_000;
 const VIDEO_FPS = 30;
 const VIDEO_FRAME_DURATION_TIMESTAMP = VIDEO_CLOCK_RATE / VIDEO_FPS; // 3000
 const VIDEO_FRAME_SAMPLES = OPUS_CLOCK_RATE / VIDEO_FPS; // 1600
-const MAX_CATCH_UP_MS = 150;
+const MAX_CATCH_UP_MS = 2000;
+const CATCH_UP_PACE_MS = 4;
 const SILENCE_OPUS_PACKET = Buffer.from([0xf8, 0xff, 0xfe]);
 const SILENCE_SAMPLES = 960;
 
@@ -463,6 +464,10 @@ export class WhipMediaPublisher {
         const waitMs = dueAt - now;
         if (waitMs > 2) {
           await delay(waitMs - 1, undefined, {
+            signal: this.abortController.signal,
+          });
+        } else if (waitMs < -CATCH_UP_PACE_MS) {
+          await delay(CATCH_UP_PACE_MS, undefined, {
             signal: this.abortController.signal,
           });
         }

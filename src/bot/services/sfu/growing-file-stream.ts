@@ -5,18 +5,19 @@ import { promisify } from 'util';
 const readAsync = promisify(fs.read);
 
 export class GrowingFileStream extends Readable {
-  private fd: number | null = null;
+  private fd: number | null;
   private position = 0;
   private isStreamClosed = false;
   private reading = false;
   private scratchBuffer = Buffer.allocUnsafe(64 * 1024);
 
   constructor(
-    private readonly filePath: string,
+    filePath: string,
     private readonly isWriterFinished: () => boolean,
     private readonly getWriterError: () => Error | null,
   ) {
     super({ highWaterMark: 64 * 1024 });
+    this.fd = fs.openSync(filePath, 'r');
   }
 
   static open(
@@ -35,22 +36,6 @@ export class GrowingFileStream extends Readable {
 
   private async readLoop(size: number): Promise<void> {
     try {
-      if (this.fd === null) {
-        if (!fs.existsSync(this.filePath)) {
-          if (this.isWriterFinished()) {
-            this.reading = false;
-            this.push(null);
-            return;
-          }
-          setTimeout(() => {
-            this.reading = false;
-            this._read(size);
-          }, 50);
-          return;
-        }
-        this.fd = fs.openSync(this.filePath, 'r');
-      }
-
       const targetSize = Math.max(size, 64 * 1024);
       if (this.scratchBuffer.length < targetSize) {
         this.scratchBuffer = Buffer.allocUnsafe(targetSize);

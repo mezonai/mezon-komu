@@ -111,14 +111,36 @@ export class Ncc8SchedulerService {
     });
   }
 
+  private findActiveNcc8(): Promise<Ncc8 | null> {
+    return this.ncc8Data.findOne({
+      where: { isActive: true },
+      order: { ncc8Id: 'DESC', id: 'DESC' },
+    });
+  }
+
+  @Cron('45 10 * * 1,3,5', { timeZone: 'Asia/Ho_Chi_Minh' })
+  async ncc8PrepareScheduler() {
+    try {
+      const latestNcc8 = await this.findActiveNcc8();
+      if (latestNcc8?.url) {
+        await this.ncc8Service.encodeAhead(
+          latestNcc8.url,
+          latestNcc8.channelId,
+        );
+      }
+    } catch (error) {
+      console.error(
+        '[Ncc8Scheduler] Could not encode NCC8 ahead of time:',
+        error,
+      );
+    }
+  }
+
   @Cron('30 11 * * 1,3,5', { timeZone: 'Asia/Ho_Chi_Minh' })
   async ncc8Scheduler() {
     console.log(`[Ncc8Scheduler] ncc8Scheduler triggered at ${new Date().toISOString()}`);
     try {
-      const latestNcc8 = await this.ncc8Data.findOne({
-        where: { isActive: true },
-        order: { ncc8Id: 'DESC', id: 'DESC' },
-      });
+      const latestNcc8 = await this.findActiveNcc8();
 
       if (!latestNcc8?.url) {
         console.warn('[Ncc8Scheduler] No active NCC8 found in database.');

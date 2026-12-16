@@ -2,6 +2,7 @@ import { MediaPreparer, StreamPipeline } from './media-preparer';
 import { WhipMediaPublisher } from './whip-media-publisher';
 
 export type WorkerCommand =
+  | { type: 'encode'; playUrl: string }
   | { type: 'prepare'; playUrl: string }
   | { type: 'publish'; whipUrl: string; token: string }
   | { type: 'stop' };
@@ -51,6 +52,18 @@ async function shutdown(exitCode = 0): Promise<void> {
 
 process.on('message', async (msg: WorkerCommand) => {
   if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'encode') {
+    try {
+      pipeline = await MediaPreparer.openPipeline(msg.playUrl);
+      await pipeline.encoded;
+      await shutdown(0);
+    } catch (err) {
+      console.error('[Ncc8Worker] Encoding ahead failed:', err);
+      await shutdown(1);
+    }
+    return;
+  }
 
   if (msg.type === 'prepare') {
     if (shuttingDown) return;
