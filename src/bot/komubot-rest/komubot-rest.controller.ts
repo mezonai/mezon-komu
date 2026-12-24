@@ -129,10 +129,13 @@ export class KomubotrestController {
         userId: payload.mezon_id,
         clan_id: process.env.KOMUBOTREST_CLAN_NCC_ID,
       },
+      relations: ['user'],
     });
     const userIdentifier =
       userClanProfile?.clan_nick?.trim() ||
-      userClanProfile?.username?.trim();
+      userClanProfile?.user?.clan_nick?.trim() ||
+      userClanProfile?.username?.trim() ||
+      userClanProfile?.user?.username?.trim();
 
     if (!userIdentifier || userClanProfile?.deactive === true) {
       throw new HttpException(

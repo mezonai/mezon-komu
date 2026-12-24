@@ -82,12 +82,13 @@ export class ExtendersService {
   ): Promise<void> {
     if (!message.clan_id || message.clan_id === '0') return;
 
+    const clanNick = message.clan_nick?.trim();
     const profileData = {
       userId: message.sender_id,
       clan_id: message.clan_id,
       username: message.username,
       display_name: message.display_name ?? '',
-      clan_nick: message.clan_nick ?? '',
+      clan_nick: clanNick || '',
       avatar: message.avatar,
       clan_avatar: message.clan_avatar || message.avatar,
       last_message_id: message.message_id,
@@ -95,24 +96,23 @@ export class ExtendersService {
       deactive: false,
     };
 
+    const updateColumns = [
+      'username',
+      'display_name',
+      ...(clanNick ? ['clan_nick'] : []),
+      'avatar',
+      'clan_avatar',
+      'last_message_id',
+      'last_message_time',
+      'deactive',
+    ];
+
     await this.userClanProfileRepository
       .createQueryBuilder()
       .insert()
       .into(UserClanProfile)
       .values({ ...profileData, createdAt: now })
-      .orUpdate(
-        [
-          'username',
-          'display_name',
-          'clan_nick',
-          'avatar',
-          'clan_avatar',
-          'last_message_id',
-          'last_message_time',
-          'deactive',
-        ],
-        ['userId', 'clan_id'],
-      )
+      .orUpdate(updateColumns, ['userId', 'clan_id'])
       .execute();
   }
 }
