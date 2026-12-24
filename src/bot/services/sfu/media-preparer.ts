@@ -9,10 +9,16 @@ import { GrowingFileStream } from './growing-file-stream';
 
 const logger = new Logger('MediaPreparer');
 
+const START_BUFFER_SECONDS = 5;
+const OGG_PAGES_PER_SECOND = 25;
+const OGG_BYTES_PER_SECOND = 16 * 1024;
+const VIDEO_FRAMES_PER_SECOND = 30;
+
 export interface StreamPipeline {
   audioStream: NodeJS.ReadableStream;
   videoStream?: NodeJS.ReadableStream;
   hasVideo: boolean;
+  encoded?: Promise<void>;
   cleanup: () => Promise<void>;
 }
 
@@ -201,6 +207,9 @@ export class MediaPreparer {
     const ffmpegBin = resolveBinary('ffmpeg');
     logger.log(`[MediaPreparer] Using ffmpeg binary: ${ffmpegBin}`);
     const proc = spawn(ffmpegBin, ffmpegArgs);
+    const killWithWorker = () => proc.kill('SIGKILL');
+    process.once('exit', killWithWorker);
+    proc.once('close', () => process.off('exit', killWithWorker));
 
     let isFinished = false;
     let procError: Error | null = null;
@@ -259,14 +268,14 @@ export class MediaPreparer {
     logger.log(`Initial buffer ready. Opening GrowingFileStream readers.`);
 
     const audioStream = GrowingFileStream.open(
-      oggPartPath,
+      fs.existsSync(oggPartPath) ? oggPartPath : oggFinalPath,
       () => isFinished,
       () => procError,
     );
 
     const videoStream = info.hasVideo
       ? GrowingFileStream.open(
-        h264PartPath,
+          fs.existsSync(h264PartPath) ? h264PartPath : h264FinalPath,
         () => isFinished,
         () => procError,
       )
@@ -276,6 +285,7 @@ export class MediaPreparer {
       audioStream,
       videoStream,
       hasVideo: info.hasVideo,
+      encoded: writerPromise,
       cleanup: async () => {
         try {
           proc.kill('SIGKILL');
@@ -313,12 +323,14 @@ export class MediaPreparer {
 
       // In Ogg Opus, Page 1 is OpusHead, Page 2 is OpusTags, and audio data starts from Page 3.
       // With -page_duration 40000, pages are written in fine 40ms grains (~2 packets per page).
-      // We ensure at least 25 pages (~1s) or 32KB of audio data before starting.
       const oggOk =
-        oggMarkers >= 25 ||
-        (fs.existsSync(oggPath) && fs.statSync(oggPath).size >= 32 * 1024);
-      // For H264: 30 markers = 30 AUD frames (~1s of 30fps video for safety buffer)
-      const h264Ok = !h264Path || h264Markers >= 30;
+        oggMarkers >= START_BUFFER_SECONDS * OGG_PAGES_PER_SECOND ||
+        (fs.existsSync(oggPath) &&
+          fs.statSync(oggPath).size >=
+            START_BUFFER_SECONDS * OGG_BYTES_PER_SECOND);
+      const h264Ok =
+        !h264Path ||
+        h264Markers >= START_BUFFER_SECONDS * VIDEO_FRAMES_PER_SECOND;
 
       if (oggOk && h264Ok) {
         logger.log(
@@ -332,7 +344,7 @@ export class MediaPreparer {
         lastLogTime = now;
         const oggSize = fs.existsSync(oggPath) ? fs.statSync(oggPath).size : 0;
         logger.log(
-          `[MediaPreparer] Buffering... elapsed=${now - start}ms, oggMarkers=${oggMarkers} (size=${oggSize}B), h264Markers=${h264Markers}${h264Path ? '/45' : ''}`,
+          `[MediaPreparer] Buffering... elapsed=${now - start}ms, oggMarkers=${oggMarkers} (size=${oggSize}B), h264Markers=${h264Markers}${h264Path ? `/${START_BUFFER_SECONDS * VIDEO_FRAMES_PER_SECOND}` : ''}`,
         );
       }
 
