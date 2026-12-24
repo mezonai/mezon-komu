@@ -73,6 +73,25 @@ export function resolveBinary(name: 'ffmpeg' | 'ffprobe'): string {
 export class MediaPreparer {
   private static tempDir = path.join(os.tmpdir(), 'komu_media_temp');
 
+  static clearCache(): number {
+    if (!fs.existsSync(this.tempDir)) return 0;
+    let removed = 0;
+    for (const entry of fs.readdirSync(this.tempDir)) {
+      if (entry.endsWith('.part')) continue;
+      const fullPath = path.join(this.tempDir, entry);
+      try {
+        if (fs.statSync(fullPath).isFile()) {
+          fs.unlinkSync(fullPath);
+          removed++;
+        }
+      } catch (err) {
+        logger.warn(`[MediaPreparer] Failed to remove cache file ${entry}:`, err);
+      }
+    }
+    logger.log(`[MediaPreparer] Cleared ${removed} cached media file(s) from ${this.tempDir}.`);
+    return removed;
+  }
+
   static async openPipeline(urlOrPath: string): Promise<StreamPipeline> {
     if (!fs.existsSync(this.tempDir)) {
       fs.mkdirSync(this.tempDir, { recursive: true });

@@ -21,6 +21,7 @@ import { ReplyMezonMessage } from '../asterisk-commands/dto/replyMessage.dto';
 import { MessageQueue } from '../services/messageQueue.service';
 import { TimeSheetService } from '../services/timesheet.services';
 import { NCC8Service } from '../services/ncc8.services';
+import { MediaPreparer } from '../services/sfu/media-preparer';
 import { Ncc8ScheduleConfigService } from '../services/ncc8ScheduleConfig.service';
 import { nccProfileMatchesListSql } from '../utils/user-clan-profile';
 
@@ -52,6 +53,15 @@ export class Ncc8SchedulerService {
       .where('upload_file.file_type = :fileType', { fileType })
       .orderBy('upload_file.episode', 'DESC')
       .getOne();
+  }
+
+  @Cron('0 8 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  ncc8ClearCacheScheduler() {
+    try {
+      MediaPreparer.clearCache();
+    } catch (error) {
+      console.error('[Ncc8Scheduler] Error clearing NCC8 media cache:', error);
+    }
   }
 
   @Cron('29 11 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
