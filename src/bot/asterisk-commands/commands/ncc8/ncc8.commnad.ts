@@ -135,6 +135,7 @@ export class Ncc8Command extends CommandMessage {
     if (!args[1]) return this.replyHelp(message);
 
     const ncc8Id = Number(args[1]);
+    const urlArg = args[2]?.trim();
     const attachment = message.attachments?.[0];
 
     if (!Number.isInteger(ncc8Id) || ncc8Id <= 0) {
@@ -149,58 +150,116 @@ export class Ncc8Command extends CommandMessage {
       return this.replyText(`❌ NCC8 ${ncc8Id} is already active.`, message);
     }
 
-    if (!attachment?.url || !attachment?.filename) {
-      return this.replyText('❌ Please attach an NCC8 audio file.', message);
+    let rawUrl: string;
+    let fileName: string;
+
+    if (urlArg) {
+      if (!this.isValidHttpUrl(urlArg)) {
+        return this.replyText('❌ Invalid media URL.', message);
+      }
+      rawUrl = urlArg;
+      fileName = this.extractFileNameFromUrl(urlArg, ncc8Id);
+    } else if (attachment?.url && attachment?.filename) {
+      rawUrl = attachment.url;
+      fileName = attachment.filename;
+    } else {
+      return this.replyText(
+        '❌ Please attach an NCC8 media file or provide a URL.',
+        message,
+      );
     }
 
-    const cleanUrl = attachment.url.split('?')[0];
-    let fileUrl = attachment.url;
+    const cleanUrl = rawUrl.split('?')[0];
+    const isMezonCdn = cleanUrl.includes('cdn.mezon.');
+    const isHlsUrl =
+      cleanUrl.includes('/hls/') || /\.m3u8$/i.test(cleanUrl);
+    const hlsUrl = this.buildMezonHlsUrl(cleanUrl);
+    const presignFinish = (
+      message.content as (typeof message.content & { presign_finish?: unknown }) | undefined
+    )?.presign_finish;
+    const isPresignUpload =
+      !urlArg && Array.isArray(presignFinish) && presignFinish.length > 0;
 
-    try {
-      const cdnSig = await this.clientService.getClient().generateCDNSignature({
-        channel_id: message.channel_id,
-      });
-      if (cdnSig?.signature) {
-        const sig = cdnSig.signature.startsWith('?')
-          ? cdnSig.signature.slice(1)
-          : cdnSig.signature;
-        fileUrl = `${cleanUrl}?${sig}`;
-      } else {
+    let storedUrl = isMezonCdn ? cleanUrl : rawUrl;
+    let fileUrl = rawUrl;
+
+    if (isPresignUpload && hlsUrl) {
+      storedUrl = hlsUrl;
+      fileUrl = hlsUrl;
+    } else if (isMezonCdn && !isHlsUrl) {
+      let fileChannelId = message.channel_id;
+      try {
+        const parts = new URL(cleanUrl).pathname.split('/').filter(Boolean);
+        if (parts.length >= 2 && /^\d+$/.test(parts[1])) {
+          fileChannelId = parts[1];
+        }
+      } catch {}
+
+      try {
+        const cdnSig = await this.clientService
+          .getClient()
+          .generateCDNSignature({
+            channel_id: fileChannelId,
+          });
+        if (cdnSig?.signature) {
+          const sig = cdnSig.signature.startsWith('?')
+            ? cdnSig.signature.slice(1)
+            : cdnSig.signature;
+          fileUrl = `${cleanUrl}?${sig}`;
+        } else {
+          return this.replyText(
+            '❌ Cannot generate CDN signature for the audio.',
+            message,
+          );
+        }
+      } catch (error) {
+        console.error(
+          'Failed to generate CDN signature for NCC8 attachment:',
+          error,
+        );
         return this.replyText(
           '❌ Cannot generate CDN signature for the audio.',
           message,
         );
       }
-    } catch (error) {
-      console.error('Failed to generate CDN signature for NCC8 attachment:', error);
-      return this.replyText(
-        '❌ Cannot generate CDN signature for the audio.',
-        message,
-      );
     }
 
     try {
-      const codecInfo = await this.ffmpegService.getVideoCodecInfo(
-        fileUrl,
-      );
+      let codecInfo: { video: string; audio: string };
+      try {
+        codecInfo = await this.getVideoCodecInfoWithRetry(fileUrl);
+      } catch (error) {
+        const errMsg =
+          error instanceof Error ? error.message : String(error ?? '');
+        if (
+          hlsUrl &&
+          fileUrl !== hlsUrl &&
+          /404|not found/i.test(errMsg)
+        ) {
+          codecInfo = await this.getVideoCodecInfoWithRetry(hlsUrl);
+          storedUrl = hlsUrl;
+        } else {
+          throw error;
+        }
+      }
       if (!codecInfo.audio && !codecInfo.video) {
         return this.replyText(
-          '❌ Cannot detect audio or video stream in the attached file.',
+          '❌ Cannot detect audio or video stream in the media file.',
           message,
         );
       }
     } catch (error) {
       console.error('Failed to read NCC8 media codec:', error);
       return this.replyText(
-        '❌ Cannot read the attached media codec.',
+        '❌ Cannot read the media codec.',
         message,
       );
     }
 
     await this.ncc8Data.insert({
       ncc8Id,
-      url: cleanUrl,
-      fileName: attachment.filename,
+      url: storedUrl,
+      fileName,
       author: message.username,
       isActive: true,
       channelId: message.channel_id,
@@ -310,7 +369,7 @@ export class Ncc8Command extends CommandMessage {
           footer: {
             text: 'Powered by Mezon',
             icon_url:
-              'https://cdn.mezon.vn/1837043892743049216/1840654271217930240/1827994776956309500/857_0246x0w.webp',
+              'https://play-lh.googleusercontent.com/bsmWP6NITo2u0FFQC8nD_K-pEX3tKPjItUAK85ccOI4Bq2qdhxdKBPHtbSJqrQDgrr0Bc-SXipyqpUsIposl=w480-h960-rw',
           },
         },
       ];
@@ -323,11 +382,82 @@ export class Ncc8Command extends CommandMessage {
     }
   }
 
+  private isValidHttpUrl(value: string): boolean {
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  private extractFileNameFromUrl(rawUrl: string, ncc8Id: number): string {
+    try {
+      const segments = new URL(rawUrl).pathname
+        .split('/')
+        .filter(Boolean)
+        .map((segment) => decodeURIComponent(segment));
+      if (segments.length === 0) return `ncc8_${ncc8Id}`;
+      const last = segments[segments.length - 1];
+      if (/\.m3u8$/i.test(last) && segments.length >= 2) {
+        return segments[segments.length - 2];
+      }
+      return last;
+    } catch {
+      return `ncc8_${ncc8Id}`;
+    }
+  }
+
+  private buildMezonHlsUrl(cleanUrl: string): string | null {
+    try {
+      const parsed = new URL(cleanUrl);
+      if (!parsed.hostname.includes('cdn.mezon.')) return null;
+      if (
+        parsed.pathname.startsWith('/hls/') ||
+        parsed.pathname.endsWith('.m3u8')
+      ) {
+        return null;
+      }
+      if (!/\.(mp4|mov|mkv|webm|avi|flv)$/i.test(parsed.pathname)) {
+        return null;
+      }
+      return `${parsed.origin}/hls${parsed.pathname}/index.m3u8`;
+    } catch {
+      return null;
+    }
+  }
+
+  private async getVideoCodecInfoWithRetry(
+    fileUrl: string,
+    maxAttempts = 5,
+    delayMs = 3000,
+  ) {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await this.ffmpegService.getVideoCodecInfo(fileUrl);
+      } catch (error) {
+        lastError = error;
+        const message =
+          error instanceof Error ? error.message : String(error ?? '');
+        const isNotFound = /404|not found/i.test(message);
+        if (!isNotFound || attempt === maxAttempts) {
+          throw error;
+        }
+        console.warn(
+          `[Ncc8Command] ffprobe got 404 (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms...`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    throw lastError;
+  }
+
   private replyHelp(message: ChannelMessage) {
     const messageContent =
       'Commands:\n' +
       '*ncc8 play ID\n' +
-      '*ncc8 add ID (attach an audio file)\n' +
+      '*ncc8 add ID [URL] (attach a file or provide a URL)\n' +
       '*ncc8 playlist\n' +
       '*ncc8 playlist inactive\n' +
       '*ncc8 toggleactive DATABASE_ID\n' +

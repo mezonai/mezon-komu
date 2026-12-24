@@ -79,7 +79,7 @@ export class MediaPreparer {
     }
 
     const cleanUrl = urlOrPath.split('?')[0];
-    const isVideoExtension = /\.(mp4|mov|mkv|webm|avi|flv)$/i.test(cleanUrl);
+    const isVideoExtension = /\.(mp4|mov|mkv|webm|avi|flv|m3u8)$/i.test(cleanUrl);
     const urlHash = createHash('md5').update(`v5:${cleanUrl}`).digest('hex');
     const oggFinalPath = path.join(this.tempDir, `${urlHash}.ogg`);
     const h264FinalPath = path.join(this.tempDir, `${urlHash}.h264`);
@@ -390,7 +390,7 @@ export class MediaPreparer {
 
   private static probeMediaInfo(urlOrPath: string): Promise<MediaStreamInfo> {
     return new Promise((resolve) => {
-      const isVideoExtension = /\.(mp4|mov|mkv|webm|avi|flv)(\?|$)/i.test(urlOrPath);
+      const isVideoExtension = /\.(mp4|mov|mkv|webm|avi|flv|m3u8)(\?|$)/i.test(urlOrPath);
       const fallbackResult: MediaStreamInfo = {
         hasAudio: true,
         hasVideo: isVideoExtension,

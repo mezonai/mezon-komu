@@ -27,6 +27,25 @@ export class DynamicExcuteCommand extends CommandMessage {
     } catch { }
   }
 
+  private buildMezonHlsUrl(cleanUrl: string): string | null {
+    try {
+      const parsed = new URL(cleanUrl);
+      if (!parsed.hostname.includes('cdn.mezon.')) return null;
+      if (
+        parsed.pathname.startsWith('/hls/') ||
+        parsed.pathname.endsWith('.m3u8')
+      ) {
+        return null;
+      }
+      if (!/\.(mp4|mov|mkv|webm|avi|flv)$/i.test(parsed.pathname)) {
+        return null;
+      }
+      return `${parsed.origin}/hls${parsed.pathname}/index.m3u8`;
+    } catch {
+      return null;
+    }
+  }
+
   async getGifSize(url: string) {
     const res = await axios.get(url, {
       responseType: 'arraybuffer',
@@ -76,9 +95,12 @@ export class DynamicExcuteCommand extends CommandMessage {
       if (!findCommand) return;
       const rawUrl = JSON.parse(findCommand.output);
       const cleanUrl = rawUrl.split('?')[0];
+      const isMezonCdn = cleanUrl.includes('cdn.mezon.');
+      const hlsUrl = this.buildMezonHlsUrl(cleanUrl);
       let url = rawUrl;
+      let cdnSigQuery = '';
 
-      if (cleanUrl.includes('cdn.mezon.')) {
+      if (isMezonCdn) {
         let fileChannelId = findCommand.channelId;
         if (!fileChannelId) {
           try {
@@ -97,17 +119,30 @@ export class DynamicExcuteCommand extends CommandMessage {
             channel_id: fileChannelId,
           });
           if (cdnSig?.signature) {
-            const sig = cdnSig.signature.startsWith('?')
+            cdnSigQuery = cdnSig.signature.startsWith('?')
               ? cdnSig.signature.slice(1)
               : cdnSig.signature;
-            url = `${cleanUrl}?${sig}`;
+            url = `${cleanUrl}?${cdnSigQuery}`;
           }
         } catch (sigErr) {
           console.error('[DynamicCommand] Failed to generate CDN signature:', sigErr);
         }
       }
 
-      const extension = cleanUrl.split('.').pop()?.toLowerCase();
+      let response;
+      try {
+        response = await axios.head(url);
+      } catch (headErr: any) {
+        if (hlsUrl && cleanUrl !== hlsUrl && headErr?.response?.status === 404) {
+          url = cdnSigQuery ? `${hlsUrl}?${cdnSigQuery}` : hlsUrl;
+          response = await axios.head(url);
+        } else {
+          throw headErr;
+        }
+      }
+
+      const resolvedCleanUrl = url.split('?')[0];
+      const extension = resolvedCleanUrl.split('.').pop()?.toLowerCase();
       const isImage = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'].includes(
         extension,
       ); // use with contentType=binary/octet-stream
@@ -119,8 +154,8 @@ export class DynamicExcuteCommand extends CommandMessage {
         'flv',
         'mkv',
         'webm',
+        'm3u8',
       ].includes(extension); // use with contentType=binary/octet-stream
-      const response = await axios.head(url);
       let attachmentSize = { width: 0, height: 0 };
       try {
         attachmentSize = await this.getAttachmentSize(url);
@@ -136,7 +171,9 @@ export class DynamicExcuteCommand extends CommandMessage {
       }
       let contentType = String(response.headers['content-type'] ?? '');
 
-      if (contentType.includes('binary/octet-stream')) {
+      if (contentType.includes('mpegurl') || extension === 'm3u8') {
+        contentType = 'video/mp4';
+      } else if (contentType.includes('binary/octet-stream')) {
         if (isImage) {
           contentType = `image/${extension}`;
         } else if (isVideo) {

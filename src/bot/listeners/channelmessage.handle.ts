@@ -348,7 +348,7 @@ export class EventListenerChannelMessage {
     const presignFinish = messageContent?.presign_finish;
     const isNcc8AddMessage =
       typeof msg.content?.t === 'string' &&
-      /^\s*\*ncc8\s+add(?:\s|$)/i.test(msg.content.t);
+      /^\s*(?:\*ncc8\s+add|\*register)(?:\s|$)/i.test(msg.content.t);
 
     if (!isNcc8AddMessage) {
       return {

@@ -2,9 +2,8 @@
 export const BOT_ID = process.env.BOT_KOMU_ID;
 
 export const EMAIL_DOMAIN = 'ncc.asia';
-
 export const MEZON_IMAGE_URL =
-  'https://cdn.mezon.vn/1837043892743049216/1840654271217930240/1827994776956309500/857_0246x0w.webp';
+  'https://play-lh.googleusercontent.com/bsmWP6NITo2u0FFQC8nD_K-pEX3tKPjItUAK85ccOI4Bq2qdhxdKBPHtbSJqrQDgrr0Bc-SXipyqpUsIposl=w480-h960-rw';
 
 export const MEZON_EMBED_FOOTER = {
   text: 'Powered by Mezon',
@@ -146,16 +145,16 @@ export enum ERequestAbsenceDayType {
   REMOTE = 'REMOTE',
   OFFCUSTOM = 'OFFCUSTOM',
   HELP = 'request remote\n' +
-    'command: *ts remote\n' +
-    '\n' +
-    'request off\n' +
-    'command: *ts off\n' +
-    '\n' +
-    'request onsite\n' +
-    'command: *ts onsite\n' +
-    '\n' +
-    'request Đi muộn/ Về sớm\n' +
-    'command: *ts offcustom ',
+  'command: *ts remote\n' +
+  '\n' +
+  'request off\n' +
+  'command: *ts off\n' +
+  '\n' +
+  'request onsite\n' +
+  'command: *ts onsite\n' +
+  '\n' +
+  'request Đi muộn/ Về sớm\n' +
+  'command: *ts offcustom ',
 }
 
 export enum EValueTypeOfWork {
@@ -180,21 +179,21 @@ export enum ERequestW2Type {
   PROBATIONARYCONFIRMATION = 'probationaryconfirmation',
   WFH = 'wfh',
   HELP = '' +
-    'Change Office Request\n' +
-    'command: *w2request changeoffice\n' +
-    '\n' +
-    'Device Request\n' +
-    'command: *w2request device\n' +
-    '\n' +
-    'Office Equipment Request\n' +
-    'command: *w2request officeequipment\n' +
-    '\n' +
-    'Probationary Confirmation Request\n' +
-    'command: *w2request probationaryconfirmation\n' +
-    '\n' +
-    'WFH Request\n' +
-    'command: *w2request wfh' +
-    '',
+  'Change Office Request\n' +
+  'command: *w2request changeoffice\n' +
+  '\n' +
+  'Device Request\n' +
+  'command: *w2request device\n' +
+  '\n' +
+  'Office Equipment Request\n' +
+  'command: *w2request officeequipment\n' +
+  '\n' +
+  'Probationary Confirmation Request\n' +
+  'command: *w2request probationaryconfirmation\n' +
+  '\n' +
+  'WFH Request\n' +
+  'command: *w2request wfh' +
+  '',
 }
 
 export enum EPMRequestAbsenceDay {

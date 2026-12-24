@@ -181,7 +181,7 @@ export class Ncc8SchedulerService {
         footer: {
           text: 'Powered by Mezon',
           icon_url:
-            'https://cdn.mezon.vn/1837043892743049216/1840654271217930240/1827994776956309500/857_0246x0w.webp',
+            'https://play-lh.googleusercontent.com/bsmWP6NITo2u0FFQC8nD_K-pEX3tKPjItUAK85ccOI4Bq2qdhxdKBPHtbSJqrQDgrr0Bc-SXipyqpUsIposl=w480-h960-rw',
         },
       },
     ];

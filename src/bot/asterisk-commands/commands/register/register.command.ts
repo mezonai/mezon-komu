@@ -41,7 +41,7 @@ export class DynamicCommand extends CommandMessage {
       if (!args[0] || (!args[1] && !attachmentUrl && !['check', 'delete', 'list'].includes(args[0]))) {
         const messageContent =
           '' +
-          'Command: *register commandname url' +
+          'Command: *register commandname [url] (attach a file or provide a URL)' +
           '\n' +
           'Example: *register ncc https://ncc.asia/assets/images/logo.png' +
           '';
@@ -54,7 +54,7 @@ export class DynamicCommand extends CommandMessage {
         );
       }
 
-      if (args[0] === 'list' && !args[1].startsWith('http')) {
+      if (args[0] === 'list' && args[1] && !args[1].startsWith('http')) {
         const username = args[1];
         const findUser = await this.userRepository.findOne({
           where: [
@@ -207,9 +207,25 @@ export class DynamicCommand extends CommandMessage {
       }
       const output = rawOutput;
       const cleanUrl = output.split('?')[0];
-      let checkUrl = output;
+      const isMezonCdn = cleanUrl.includes('cdn.mezon.');
+      const hlsUrl = this.buildMezonHlsUrl(cleanUrl);
+      const presignFinish = (
+        message.content as
+          | (typeof message.content & { presign_finish?: unknown })
+          | undefined
+      )?.presign_finish;
+      const isPresignUpload =
+        !args[1] && Array.isArray(presignFinish) && presignFinish.length > 0;
 
-      if (cleanUrl.includes('cdn.mezon.')) {
+      let storedUrl = isPresignUpload && hlsUrl
+        ? hlsUrl
+        : isMezonCdn
+          ? cleanUrl
+          : output;
+      let checkUrl = storedUrl;
+      let cdnSigQuery = '';
+
+      if (isMezonCdn) {
         let fileChannelId = message.channel_id;
         try {
           const parts = new URL(cleanUrl).pathname.split('/').filter(Boolean);
@@ -219,23 +235,45 @@ export class DynamicCommand extends CommandMessage {
         } catch {}
 
         try {
-          const cdnSig = await this.clientService.getClient().generateCDNSignature({
-            channel_id: fileChannelId,
-          });
+          const cdnSig = await this.clientService
+            .getClient()
+            .generateCDNSignature({
+              channel_id: fileChannelId,
+            });
           if (cdnSig?.signature) {
-            const sig = cdnSig.signature.startsWith('?')
+            cdnSigQuery = cdnSig.signature.startsWith('?')
               ? cdnSig.signature.slice(1)
               : cdnSig.signature;
-            checkUrl = `${cleanUrl}?${sig}`;
+            checkUrl = `${storedUrl}?${cdnSigQuery}`;
           }
         } catch (sigErr) {
-          console.error('[RegisterCommand] Failed to generate CDN signature for validation:', sigErr);
+          console.error(
+            '[RegisterCommand] Failed to generate CDN signature for validation:',
+            sigErr,
+          );
         }
       }
 
-      const response = await axios.head(checkUrl);
+      let response;
+      try {
+        response = await this.headWithRetry(checkUrl);
+      } catch (headErr: any) {
+        if (
+          hlsUrl &&
+          storedUrl !== hlsUrl &&
+          headErr?.response?.status === 404
+        ) {
+          const signedHlsUrl = cdnSigQuery ? `${hlsUrl}?${cdnSigQuery}` : hlsUrl;
+          response = await this.headWithRetry(signedHlsUrl);
+          storedUrl = hlsUrl;
+        } else {
+          throw headErr;
+        }
+      }
+
       const contentType = String(response.headers['content-type'] ?? '');
-      const extension = cleanUrl.split('.').pop()?.toLowerCase();
+      const resolvedCleanUrl = storedUrl.split('?')[0];
+      const extension = resolvedCleanUrl.split('.').pop()?.toLowerCase();
       const isImage = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'].includes(
         extension,
       ); // use with contentType=binary/octet-stream
@@ -247,16 +285,20 @@ export class DynamicCommand extends CommandMessage {
         'flv',
         'mkv',
         'webm',
+        'm3u8',
       ].includes(extension); // use with contentType=binary/octet-stream
+      const isHlsContentType =
+        contentType.includes('mpegurl') || extension === 'm3u8';
       if (
         contentType.includes('image') ||
         contentType.includes('video') ||
+        isHlsContentType ||
         (contentType.includes('binary/octet-stream') && (isImage || isVideo))
       ) {
         await this.dynamicRepository.insert({
           userId: message.sender_id,
           command: args[0],
-          output: JSON.stringify(cleanUrl),
+          output: JSON.stringify(storedUrl),
           channelId: message.channel_id,
         });
         const messageContent = '' + '✅ Dynamic saved.' + '';
@@ -290,5 +332,40 @@ export class DynamicCommand extends CommandMessage {
         message,
       );
     }
+  }
+
+  private buildMezonHlsUrl(cleanUrl: string): string | null {
+    try {
+      const parsed = new URL(cleanUrl);
+      if (!parsed.hostname.includes('cdn.mezon.')) return null;
+      if (
+        parsed.pathname.startsWith('/hls/') ||
+        parsed.pathname.endsWith('.m3u8')
+      ) {
+        return null;
+      }
+      if (!/\.(mp4|mov|mkv|webm|avi|flv)$/i.test(parsed.pathname)) {
+        return null;
+      }
+      return `${parsed.origin}/hls${parsed.pathname}/index.m3u8`;
+    } catch {
+      return null;
+    }
+  }
+
+  private async headWithRetry(url: string, maxAttempts = 5, delayMs = 3000) {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await axios.head(url);
+      } catch (error: any) {
+        lastError = error;
+        if (error?.response?.status !== 404 || attempt === maxAttempts) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    throw lastError;
   }
 }
