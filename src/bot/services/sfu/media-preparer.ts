@@ -168,15 +168,26 @@ export class MediaPreparer {
       if (fs.existsSync(h264PartPath)) fs.unlinkSync(h264PartPath);
     } catch { }
 
+    const isHlsInput = /\.m3u8(\?|$)/i.test(urlOrPath);
     const ffmpegArgs: string[] = ['-y'];
     if (/^https?:\/\//i.test(urlOrPath)) {
-      ffmpegArgs.push(
-        '-reconnect', '1',
-        '-reconnect_streamed', '1',
-        '-reconnect_at_eof', '1',
-        '-reconnect_delay_max', '5',
-        '-multiple_requests', '1',
-      );
+      if (isHlsInput) {
+        ffmpegArgs.push(
+          '-reconnect', '1',
+          '-reconnect_streamed', '1',
+          '-reconnect_delay_max', '5',
+          '-analyzeduration', '10000000',
+          '-probesize', '16000000',
+        );
+      } else {
+        ffmpegArgs.push(
+          '-reconnect', '1',
+          '-reconnect_streamed', '1',
+          '-reconnect_at_eof', '1',
+          '-reconnect_delay_max', '5',
+          '-multiple_requests', '1',
+        );
+      }
     }
     ffmpegArgs.push(
       '-i', urlOrPath,
