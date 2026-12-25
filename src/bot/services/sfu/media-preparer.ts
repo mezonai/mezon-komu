@@ -1,4 +1,5 @@
 import { spawn } from 'child_process';
+import { once } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -168,29 +169,45 @@ export class MediaPreparer {
       if (fs.existsSync(h264PartPath)) fs.unlinkSync(h264PartPath);
     } catch { }
 
-    const isHlsInput = /\.m3u8(\?|$)/i.test(urlOrPath);
+    const isHlsInput = /^https?:\/\/.*\.m3u8(\?|$)/i.test(urlOrPath);
+    const hlsFmp4Segments = isHlsInput
+      ? await this.resolveHlsFmp4Segments(urlOrPath)
+      : null;
+
     const ffmpegArgs: string[] = ['-y'];
-    if (/^https?:\/\//i.test(urlOrPath)) {
-      if (isHlsInput) {
-        ffmpegArgs.push(
-          '-reconnect', '1',
-          '-reconnect_streamed', '1',
-          '-reconnect_delay_max', '5',
-          '-analyzeduration', '10000000',
-          '-probesize', '16000000',
-        );
-      } else {
-        ffmpegArgs.push(
-          '-reconnect', '1',
-          '-reconnect_streamed', '1',
-          '-reconnect_at_eof', '1',
-          '-reconnect_delay_max', '5',
-          '-multiple_requests', '1',
-        );
+    if (hlsFmp4Segments) {
+      logger.log(
+        `[MediaPreparer] Streaming ${hlsFmp4Segments.length} fMP4 HLS segments via stdin pipe.`,
+      );
+      ffmpegArgs.push(
+        '-analyzeduration', '10000000',
+        '-probesize', '16000000',
+        '-f', 'mp4',
+        '-i', 'pipe:0',
+      );
+    } else {
+      if (/^https?:\/\//i.test(urlOrPath)) {
+        if (isHlsInput) {
+          ffmpegArgs.push(
+            '-reconnect', '1',
+            '-reconnect_streamed', '1',
+            '-reconnect_delay_max', '5',
+            '-analyzeduration', '10000000',
+            '-probesize', '16000000',
+          );
+        } else {
+          ffmpegArgs.push(
+            '-reconnect', '1',
+            '-reconnect_streamed', '1',
+            '-reconnect_at_eof', '1',
+            '-reconnect_delay_max', '5',
+            '-multiple_requests', '1',
+          );
+        }
       }
+      ffmpegArgs.push('-i', urlOrPath);
     }
     ffmpegArgs.push(
-      '-i', urlOrPath,
       '-map', '0:a:0?',
       '-af', 'aresample=async=1:first_pts=0',
       '-c:a', 'libopus',
@@ -237,9 +254,32 @@ export class MediaPreparer {
     const ffmpegBin = resolveBinary('ffmpeg');
     logger.log(`[MediaPreparer] Using ffmpeg binary: ${ffmpegBin}`);
     const proc = spawn(ffmpegBin, ffmpegArgs);
-    const killWithWorker = () => proc.kill('SIGKILL');
+    const hlsAbortController = hlsFmp4Segments ? new AbortController() : null;
+    const killWithWorker = () => {
+      hlsAbortController?.abort();
+      proc.kill('SIGKILL');
+    };
     process.once('exit', killWithWorker);
-    proc.once('close', () => process.off('exit', killWithWorker));
+    proc.once('close', () => {
+      hlsAbortController?.abort();
+      process.off('exit', killWithWorker);
+    });
+
+    if (hlsFmp4Segments && hlsAbortController && proc.stdin) {
+      proc.stdin.on('error', () => { });
+      void this.feedHlsSegmentsToStdin(
+        hlsFmp4Segments,
+        proc.stdin,
+        hlsAbortController.signal,
+      ).catch((feedErr) => {
+        if (!hlsAbortController.signal.aborted) {
+          logger.error('[MediaPreparer] HLS segment feed failed:', feedErr);
+          try {
+            proc.stdin?.destroy(feedErr);
+          } catch { }
+        }
+      });
+    }
 
     let isFinished = false;
     let procError: Error | null = null;
@@ -317,6 +357,7 @@ export class MediaPreparer {
       hasVideo: info.hasVideo,
       encoded: writerPromise,
       cleanup: async () => {
+        hlsAbortController?.abort();
         try {
           proc.kill('SIGKILL');
         } catch { }
@@ -328,6 +369,81 @@ export class MediaPreparer {
         } catch { }
       },
     };
+  }
+
+  private static async resolveHlsFmp4Segments(
+    playlistUrl: string,
+  ): Promise<string[] | null> {
+    try {
+      const { data } = await axios.get<string>(playlistUrl, {
+        responseType: 'text',
+        timeout: 15000,
+      });
+      if (typeof data !== 'string' || !data.includes('#EXTM3U')) return null;
+      if (data.includes('#EXT-X-STREAM-INF')) return null;
+
+      const mapMatch = data.match(/#EXT-X-MAP:[^\r\n]*URI="([^"]+)"/);
+      if (!mapMatch?.[1]) return null;
+
+      const initUrl = new URL(mapMatch[1], playlistUrl).toString();
+      const segmentUrls: string[] = [];
+      for (const rawLine of data.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        segmentUrls.push(new URL(line, playlistUrl).toString());
+      }
+
+      if (segmentUrls.length === 0) return null;
+      return [initUrl, ...segmentUrls];
+    } catch (err) {
+      logger.warn(
+        `[MediaPreparer] Failed to parse HLS playlist for pipe streaming, falling back to direct ffmpeg input:`,
+        err,
+      );
+      return null;
+    }
+  }
+
+  private static async feedHlsSegmentsToStdin(
+    segmentUrls: string[],
+    stdin: NodeJS.WritableStream,
+    signal: AbortSignal,
+  ): Promise<void> {
+    for (const segUrl of segmentUrls) {
+      if (signal.aborted || (stdin as any).destroyed) return;
+
+      let segmentBuf: Buffer | null = null;
+      let lastErr: unknown;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (signal.aborted || (stdin as any).destroyed) return;
+        try {
+          const res = await axios.get<ArrayBuffer>(segUrl, {
+            responseType: 'arraybuffer',
+            signal,
+            timeout: 30000,
+          });
+          segmentBuf = Buffer.from(res.data);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (signal.aborted || (stdin as any).destroyed) return;
+          if (attempt < 3) {
+            await new Promise((r) => setTimeout(r, attempt * 1000));
+          }
+        }
+      }
+      if (!segmentBuf) {
+        throw lastErr ?? new Error(`Failed to fetch HLS segment: ${segUrl}`);
+      }
+      if (signal.aborted || (stdin as any).destroyed) return;
+
+      if (!stdin.write(segmentBuf)) {
+        await once(stdin, 'drain', { signal });
+      }
+    }
+    if (!signal.aborted && !(stdin as any).destroyed) {
+      stdin.end();
+    }
   }
 
   private static async waitUntilPlayable(
