@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { ChannelMessageAck, ChannelType, MezonClient } from 'mezon-sdk';
+import { ChannelType, MezonClient } from 'mezon-sdk';
 import { MezonClientService } from 'src/mezon/services/client.service';
 import { ChannelMezon, User } from '../models';
 import { Repository } from 'typeorm';
@@ -44,7 +44,13 @@ export class KomuService {
       if (!userdb) {
         return null;
       }
-      let sent: ChannelMessageAck;
+      let sent:
+        | Awaited<
+            ReturnType<
+              NonNullable<Awaited<ReturnType<MezonClient['users']['fetch']>>>['sendDM']
+            >
+          >
+        | undefined;
       try {
         const user = await this.client.users.fetch(userId);
         if (!user) return;
