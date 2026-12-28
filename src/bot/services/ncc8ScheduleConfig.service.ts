@@ -5,12 +5,15 @@ import moment from 'moment-timezone';
 
 type Ncc8ScheduleConfig = {
   optionalWeekdays: number[];
+  disabledWeekdays?: number[];
 };
 
 @Injectable()
 export class Ncc8ScheduleConfigService {
   private readonly defaultWeekday = 5;
+  private readonly defaultPlaybackWeekdays = [1, 3, 5];
   private optionalWeekdays: number[] = [];
+  private disabledWeekdays: number[] = [];
   private readonly configFile = join(
     process.cwd(),
     'data',
@@ -24,13 +27,20 @@ export class Ncc8ScheduleConfigService {
   private loadConfig() {
     if (!existsSync(this.configFile)) {
       this.optionalWeekdays = [];
+      this.disabledWeekdays = [];
       return;
     }
 
     const data = JSON.parse(
       readFileSync(this.configFile, 'utf8'),
     ) as Ncc8ScheduleConfig;
-    this.optionalWeekdays = this.normalizeWeekdays(data.optionalWeekdays ?? []);
+    this.optionalWeekdays = this.normalizeWeekdays(
+      data.optionalWeekdays ?? [],
+    ).slice(-1);
+    this.disabledWeekdays =
+      this.optionalWeekdays.length > 0
+        ? [this.defaultWeekday]
+        : this.normalizeDisabledWeekdays(data.disabledWeekdays ?? []);
   }
 
   private saveConfig() {
@@ -41,7 +51,14 @@ export class Ncc8ScheduleConfigService {
 
     writeFileSync(
       this.configFile,
-      JSON.stringify({ optionalWeekdays: this.optionalWeekdays }, null, 2),
+      JSON.stringify(
+        {
+          optionalWeekdays: this.optionalWeekdays,
+          disabledWeekdays: this.disabledWeekdays,
+        },
+        null,
+        2,
+      ),
       'utf8',
     );
   }
@@ -60,9 +77,18 @@ export class Ncc8ScheduleConfigService {
     ).sort((a, b) => a - b);
   }
 
-  getEnabledWeekdays() {
+  private normalizeDisabledWeekdays(weekdays: number[]) {
     return Array.from(
-      new Set([this.defaultWeekday, ...this.optionalWeekdays]),
+      new Set(weekdays.filter((weekday) => weekday === this.defaultWeekday)),
+    ).sort((a, b) => a - b);
+  }
+
+  getEnabledWeekdays() {
+    const baseWeekdays = this.disabledWeekdays.includes(this.defaultWeekday)
+      ? []
+      : [this.defaultWeekday];
+    return Array.from(
+      new Set([...baseWeekdays, ...this.optionalWeekdays]),
     ).sort((a, b) => a - b);
   }
 
@@ -74,21 +100,48 @@ export class Ncc8ScheduleConfigService {
     return this.getEnabledWeekdays().includes(weekday);
   }
 
+  getPlaybackWeekdays() {
+    const basePlaybackWeekdays = this.defaultPlaybackWeekdays.filter(
+      (weekday) => !this.disabledWeekdays.includes(weekday),
+    );
+    return Array.from(
+      new Set([...basePlaybackWeekdays, ...this.optionalWeekdays]),
+    ).sort((a, b) => a - b);
+  }
+
+  isPlaybackWeekday(weekday: number) {
+    return this.getPlaybackWeekdays().includes(weekday);
+  }
+
   enableWeekday(weekday: number) {
-    if (weekday === this.defaultWeekday) return this.getEnabledWeekdays();
-    this.optionalWeekdays = this.normalizeWeekdays([
-      ...this.optionalWeekdays,
-      weekday,
-    ]);
+    if (weekday === this.defaultWeekday) {
+      this.optionalWeekdays = [];
+      this.disabledWeekdays = [];
+      this.saveConfig();
+      return this.getEnabledWeekdays();
+    }
+    this.optionalWeekdays = this.normalizeWeekdays([weekday]);
+    this.disabledWeekdays = [this.defaultWeekday];
     this.saveConfig();
     return this.getEnabledWeekdays();
   }
 
   disableWeekday(weekday: number) {
-    if (weekday === this.defaultWeekday) return this.getEnabledWeekdays();
+    if (weekday === this.defaultWeekday) {
+      this.disabledWeekdays = this.normalizeDisabledWeekdays([
+        ...this.disabledWeekdays,
+        weekday,
+      ]);
+      this.saveConfig();
+      return this.getEnabledWeekdays();
+    }
+    const hadWeekday = this.optionalWeekdays.includes(weekday);
     this.optionalWeekdays = this.optionalWeekdays.filter(
       (day) => day !== weekday,
     );
+    if (hadWeekday && this.optionalWeekdays.length === 0) {
+      this.disabledWeekdays = [];
+    }
     this.saveConfig();
     return this.getEnabledWeekdays();
   }

@@ -52,10 +52,14 @@ export class OpentalkCommand extends CommandMessage {
           .getOptionalWeekdays()
           .map((day) => this.ncc8ScheduleConfigService.formatWeekday(day))
           .join(', ');
+        const playbackDays = this.ncc8ScheduleConfigService
+          .getPlaybackWeekdays()
+          .map((day) => this.ncc8ScheduleConfigService.formatWeekday(day))
+          .join(', ');
         const text =
-          `NCC8 enabled days: ${enabledDays}\n` +
+          `NCC8 enabled days: ${enabledDays || 'none'}\n` +
           `Optional days: ${optionalDays || 'none'}\n` +
-          'Default day thu 6 is always enabled.';
+          `Auto-play days: ${playbackDays || 'none'}`;
         return this.replyMessageGenerate(
           { messageContent: text, mk: [{ type: 'pre', s: 0, e: text.length }] },
           message,
@@ -64,7 +68,7 @@ export class OpentalkCommand extends CommandMessage {
 
       if (!['enable', 'disable'].includes(action) || weekday === null) {
         const text =
-          'Command: *opt ncc8day list | enable <thu2|thu4|mon|wed> | disable <thu2|thu4|mon|wed>';
+          'Command: *opt ncc8day list | enable <thu2..cn|mon..sun> | disable <thu2..cn|mon..sun>';
         return this.replyMessageGenerate(
           { messageContent: text, mk: [{ type: 'pre', s: 0, e: text.length }] },
           message,
@@ -78,7 +82,14 @@ export class OpentalkCommand extends CommandMessage {
       const enabledText = enabledDays
         .map((day) => this.ncc8ScheduleConfigService.formatWeekday(day))
         .join(', ');
-      const text = `NCC8 ${action} ${this.ncc8ScheduleConfigService.formatWeekday(weekday)} success. Enabled days: ${enabledText}`;
+      const playbackText = this.ncc8ScheduleConfigService
+        .getPlaybackWeekdays()
+        .map((day) => this.ncc8ScheduleConfigService.formatWeekday(day))
+        .join(', ');
+      const text =
+        `NCC8 ${action} ${this.ncc8ScheduleConfigService.formatWeekday(weekday)} success.\n` +
+        `Enabled days: ${enabledText || 'none'}\n` +
+        `Auto-play days: ${playbackText || 'none'}`;
       return this.replyMessageGenerate(
         { messageContent: text, mk: [{ type: 'pre', s: 0, e: text.length }] },
         message,

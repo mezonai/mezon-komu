@@ -128,8 +128,17 @@ export class Ncc8SchedulerService {
     });
   }
 
-  @Cron('45 10 * * 1,3,5', { timeZone: 'Asia/Ho_Chi_Minh' })
+  @Cron('45 10 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
   async ncc8PrepareScheduler() {
+    const vietnamDate = new Date(Date.now() + 7 * 60 * 60 * 1000);
+    if (
+      !this.ncc8ScheduleConfigService.isPlaybackWeekday(
+        vietnamDate.getUTCDay(),
+      )
+    ) {
+      return;
+    }
+
     try {
       const latestNcc8 = await this.findActiveNcc8();
       if (latestNcc8?.url) {
@@ -146,8 +155,17 @@ export class Ncc8SchedulerService {
     }
   }
 
-  @Cron('30 11 * * 1,3,5', { timeZone: 'Asia/Ho_Chi_Minh' })
+  @Cron('30 11 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
   async ncc8Scheduler() {
+    const vietnamDate = new Date(Date.now() + 7 * 60 * 60 * 1000);
+    if (
+      !this.ncc8ScheduleConfigService.isPlaybackWeekday(
+        vietnamDate.getUTCDay(),
+      )
+    ) {
+      return;
+    }
+
     console.log(`[Ncc8Scheduler] ncc8Scheduler triggered at ${new Date().toISOString()}`);
     try {
       const latestNcc8 = await this.findActiveNcc8();

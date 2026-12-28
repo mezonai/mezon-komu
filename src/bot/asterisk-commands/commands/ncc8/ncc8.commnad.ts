@@ -12,6 +12,7 @@ import { EmbedProps } from 'src/bot/constants/configs';
 import { getRandomColor } from 'src/bot/utils/helper';
 import path from 'path';
 import { NCC8Service } from 'src/bot/services/ncc8.services';
+import { Ncc8ScheduleConfigService } from 'src/bot/services/ncc8ScheduleConfig.service';
 import { Cron } from '@nestjs/schedule';
 
 @Command('ncc8')
@@ -24,12 +25,22 @@ export class Ncc8Command extends CommandMessage {
     @InjectRepository(Ncc8)
     private ncc8Data: Repository<Ncc8>,
     private ncc8Service: NCC8Service,
+    private ncc8ScheduleConfigService: Ncc8ScheduleConfigService,
   ) {
     super();
   }
 
-  @Cron('11 12 * * 1,3,5', { timeZone: 'Asia/Ho_Chi_Minh' })
+  @Cron('11 12 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
   async stopNCC8Schedule() {
+    const vietnamDate = new Date(Date.now() + 7 * 60 * 60 * 1000);
+    if (
+      !this.ncc8ScheduleConfigService.isPlaybackWeekday(
+        vietnamDate.getUTCDay(),
+      )
+    ) {
+      return;
+    }
+
     await this.ncc8Service.stopNcc8();
   }
 
