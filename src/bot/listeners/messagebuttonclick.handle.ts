@@ -355,8 +355,8 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
         code: EMessageMode.DM_MESSAGE,
         create_time: '',
         sender_id: process.env.BOT_KOMU_ID,
-        username: KOMU.username || 'KOMU',
-        avatar: KOMU.avatar,
+        username: KOMU?.username || 'KOMU',
+        avatar: KOMU?.avatar,
         content: { t: '' },
         attachments: [{}],
       };
@@ -386,17 +386,41 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
             '\n(Câu hỏi đã được trả lời)',
         },
       ];
-      let dmChannel: any;
-      const channel = await this.client.channels.fetch(channelDmId);
-      if (channel.id === '0' || !channel.id) {
-        const dmClan = this.client.clans.get('0');
-        dmChannel = await dmClan.channels.fetch(channelDmId);
-      } else {
-        dmChannel = channel;
-      }
       this.messageQueue.addMessage(messageToUser);
-      const message = await dmChannel.messages.fetch(data.message_id);
-      await message.update({ embed });
+      try {
+        let dmChannel: any;
+        const channel = await this.client.channels.fetch(channelDmId);
+        if (channel.id === '0' || !channel.id) {
+          const dmClan = this.client.clans.get('0');
+          dmChannel = await dmClan.channels.fetch(channelDmId);
+        } else {
+          dmChannel = channel;
+        }
+        const message = await dmChannel.messages.fetch(data.message_id);
+        const retryDelaysMs = [1000, 2000];
+        for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+          try {
+            await message.update({ embed });
+            break;
+          } catch (updateError) {
+            if (
+              updateError?.code === 8 &&
+              attempt < retryDelaysMs.length
+            ) {
+              await sleep(retryDelaysMs[attempt]);
+              continue;
+            }
+            throw updateError;
+          }
+        }
+      } catch (updateError) {
+        console.warn(
+          '[handleAnswerQuestionWFH] Failed to update quiz message:',
+          channelDmId,
+          data.message_id,
+          updateError,
+        );
+      }
     } catch (error) {
       this.processingQuizMessages.delete(quizKey);
       await this.userRepository.update(
@@ -573,17 +597,34 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
   }
 
   private async clearErrorsForUser(userId: string, channel_id: string) {
-    const list = this.errorMessageIdByUserDaily.get(userId);
+    const errorKey = `${userId}:${channel_id}`;
+    const list = this.errorMessageIdByUserDaily.get(errorKey);
     if (!list || !list.length) return;
-    const channel = await this.client.channels.fetch(channel_id);
-    await Promise.all(
-      list.map(async (msgId) => {
-        const message = await channel.messages.fetch(msgId);
-        await message.delete();
-      }),
-    );
+    this.errorMessageIdByUserDaily.delete(errorKey);
 
-    this.errorMessageIdByUserDaily.delete(userId);
+    try {
+      const channel = await this.client.channels.fetch(channel_id);
+      await Promise.all(
+        list.map(async (msgId) => {
+          try {
+            const message = await channel.messages.fetch(msgId);
+            await message.delete();
+          } catch (error) {
+            console.warn(
+              '[clearErrorsForUser] Failed to delete error message:',
+              msgId,
+              error,
+            );
+          }
+        }),
+      );
+    } catch (error) {
+      console.warn(
+        '[clearErrorsForUser] Failed to fetch channel:',
+        channel_id,
+        error,
+      );
+    }
   }
 
   async handleSubmitDaily(data) {
@@ -596,20 +637,40 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
 
     try {
       const senderId = data.user_id;
-      const botId = data.sender_id;
       const channelId = data.channel_id;
       const splitButtonId = data.button_id.split('_');
       const messid = splitButtonId[1];
-      const clanIdValue = splitButtonId[2];
-      const modeValue = splitButtonId[3];
-      const codeMessValue = splitButtonId[4];
-      const isPublicValue = splitButtonId[5] === 'false' ? false : true;
       const ownerSenderDaily = splitButtonId[6];
       const dateValue = splitButtonId[7];
       const buttonType = splitButtonId[8];
       const authorMessageId = splitButtonId[9];
       const channel = await this.client.channels.fetch(channelId);
-      const messageAuthor = await channel.messages.fetch(authorMessageId);
+      let messageAuthor = null;
+      if (authorMessageId) {
+        try {
+          messageAuthor = await channel.messages.fetch(authorMessageId);
+        } catch (error) {
+          console.warn(
+            '[handleSubmitDaily] Failed to fetch author message:',
+            authorMessageId,
+            error,
+          );
+        }
+      }
+
+      const replyToAuthor = async (payload) => {
+        if (messageAuthor) {
+          try {
+            return await messageAuthor.reply(payload);
+          } catch (error) {
+            console.warn(
+              '[handleSubmitDaily] messageAuthor.reply failed, fallback to channel.send:',
+              error,
+            );
+          }
+        }
+        return await channel.send(payload);
+      };
 
       const invalidLength =
         '❌Please enter at least 100 characters in your daily text';
@@ -620,35 +681,12 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
       if (!isOwner) {
         return;
       }
-      //init reply message
-      const getBotInformation = await this.userRepository.findOne({
-        where: { userId: botId },
-      });
 
-      const msg: ChannelMessage = {
-        message_id: data.message_id,
-        id: '',
-        channel_id: channelId,
-        channel_label: '',
-        code: codeMessValue,
-        create_time: '',
-        sender_id: botId,
-        username: getBotInformation.username,
-        avatar: getBotInformation.avatar,
-        content: { t: '' },
-        attachments: [{}],
-      };
-
-      const isCancel = buttonType === EUnlockTimeSheet.CANCEL.toLowerCase();
       const isSubmit = buttonType === EUnlockTimeSheet.SUBMIT.toLowerCase();
-      if (!data.extra_data) {
-        if (
-          (!isOwner && (isCancel || isSubmit)) ||
-          (isOwner && (isCancel || isSubmit))
-        ) {
-          return;
-        }
+      if (!data.extra_data && isSubmit) {
+        return;
       }
+      const dailyErrorKey = `${data.user_id}:${channelId}`;
       switch (buttonType) {
         case EUnlockTimeSheet.SUBMIT.toLowerCase():
           let parsedExtraData;
@@ -689,7 +727,7 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
           }
 
           if (contentLength < 80) {
-            const messageInvalidLength = await messageAuthor.reply({
+            const messageInvalidLength = await replyToAuthor({
               t: invalidLength,
               mk: [
                 {
@@ -700,14 +738,15 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
               ],
             });
             if (!messageInvalidLength) return;
-            const list = this.errorMessageIdByUserDaily.get(data.user_id) ?? [];
+            const list =
+              this.errorMessageIdByUserDaily.get(dailyErrorKey) ?? [];
             list.push(messageInvalidLength.message_id);
-            this.errorMessageIdByUserDaily.set(data.user_id, list);
+            this.errorMessageIdByUserDaily.set(dailyErrorKey, list);
             return messageInvalidLength;
           }
 
           if (isMissingField) {
-            const messageMissingField = await messageAuthor.reply({
+            const messageMissingField = await replyToAuthor({
               t: missingField,
               mk: [
                 {
@@ -718,9 +757,10 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
               ],
             });
             if (!messageMissingField) return;
-            const list = this.errorMessageIdByUserDaily.get(data.user_id) ?? [];
+            const list =
+              this.errorMessageIdByUserDaily.get(dailyErrorKey) ?? [];
             list.push(messageMissingField.message_id);
-            this.errorMessageIdByUserDaily.set(data.user_id, list);
+            this.errorMessageIdByUserDaily.set(dailyErrorKey, list);
             return messageMissingField;
           }
           const findUser = await this.userRepository
@@ -791,15 +831,14 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
             mk: [{ type: EMarkdownType.PRE, s: 0, e: textDailySuccess.length }],
           };
           // delete ephemeral form
-          await channel.deleteEphemeral(data.user_id, data.message_id);
+          try {
+            await channel.deleteEphemeral(data.user_id, data.message_id);
+          } catch (error) {
+            console.warn('[handleSubmitDaily] deleteEphemeral failed:', error);
+          }
           // delete list messsage error
           await this.clearErrorsForUser(data.user_id, data.channel_id);
-          try {
-            await messageAuthor.reply(msgDailySuccess);
-          } catch (error) {
-            console.log('error messageAuthor', error);
-            await channel.send(msgDailySuccess);
-          }
+          await replyToAuthor(msgDailySuccess);
           break;
         case EUnlockTimeSheet.CANCEL.toLowerCase():
           const textDailyCancelSuccess = 'The daily has been cancelled';
@@ -815,16 +854,23 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
           };
 
           // delete ephemeral form
-          await channel.deleteEphemeral(data.user_id, data.message_id);
+          try {
+            await channel.deleteEphemeral(data.user_id, data.message_id);
+          } catch (error) {
+            console.warn(
+              '[handleSubmitDaily] deleteEphemeral on cancel failed:',
+              error,
+            );
+          }
           // delete list messsage error
           await this.clearErrorsForUser(data.user_id, data.channel_id);
-          await messageAuthor.reply(msgDailyCancelSuccess);
+          await replyToAuthor(msgDailyCancelSuccess);
           return;
         default:
           break;
       }
     } catch (error) {
-      console.error('Error in handleSubmitDaily:', error.message);
+      console.error('Error in handleSubmitDaily:', error);
     } finally {
       this.processingDailyMessages.delete(dailyKey);
     }
