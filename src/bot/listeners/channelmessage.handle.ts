@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import {
   Events,
@@ -47,14 +47,18 @@ const MEKNOW_URL =
   process.env.MEKNOW_URL ??
   'https://meknow.mezon.vn/forward/mezon/v1/messages';
 const NCC8_UPLOAD_CACHE_TTL_MS = 5 * 60 * 1000;
+const UPCOMING_MEETING_ROOM_HOLD_MS = 30 * 1000;
+const UPCOMING_MESSAGE_DEDUPE_TTL_MS = 60 * 1000;
 
 @Injectable()
 export class EventListenerChannelMessage {
+  private readonly logger = new Logger(EventListenerChannelMessage.name);
   private client: MezonClient;
   private readonly pendingNcc8Uploads = new Map<
     string,
     { message: ChannelMessage; cleanupTimer: NodeJS.Timeout }
   >();
+  private readonly processedUpcomingMessages = new Map<string, number>();
 
   constructor(
     private clientService: MezonClientService,
@@ -777,41 +781,110 @@ export class EventListenerChannelMessage {
     );
   }
 
+  private isDuplicateUpcomingMessage(messageId?: string) {
+    if (!messageId) return false;
+    const now = Date.now();
+    this.processedUpcomingMessages.forEach((expiresAt, id) => {
+      if (expiresAt <= now) {
+        this.processedUpcomingMessages.delete(id);
+      }
+    });
+    if (this.processedUpcomingMessages.has(messageId)) {
+      return true;
+    }
+    this.processedUpcomingMessages.set(
+      messageId,
+      now + UPCOMING_MESSAGE_DEDUPE_TTL_MS,
+    );
+    return false;
+  }
+
   @OnEvent(Events.ChannelMessage)
   async handleUpComingMessage(message: ChannelMessage) {
-    if (await this.utilsService.checkHoliday()) return;
-    if (message.code !== 13 || !message.content.t.includes('has started'))
+    if (message.code !== 13 || !message.content?.t?.includes('has started'))
       return;
-    const selectedChannel = await this.voiceRoomAllocator.allocatePreferredRoom(
-      process.env.KOMUBOTREST_CLAN_NCC_ID,
-    );
+    if (this.isDuplicateUpcomingMessage(message.message_id)) return;
+    if (await this.utilsService.checkHoliday()) return;
+
+    const clanId = process.env.KOMUBOTREST_CLAN_NCC_ID;
+    const preferredChannelIds = Array.isArray(message.content?.hg)
+      ? message.content.hg
+          .map(
+            (item: any) =>
+              item?.channelId || item?.channelid || item?.channel_id,
+          )
+          .filter(Boolean)
+      : [];
+
+    const { selectedChannel, requestedChannel, isRoomChanged, queueIndex } =
+      await this.voiceRoomAllocator.allocateRoomForEvent(
+        clanId,
+        preferredChannelIds,
+        UPCOMING_MEETING_ROOM_HOLD_MS,
+      );
     if (!selectedChannel) return;
-    const voiceChannel = await this.channelRepository.findOne({
-      where: {
-        channel_id: selectedChannel?.channel_id,
-      },
-    });
-    const messageContent = `@here Our meeting room is `;
-    const channel = await this.client.channels.fetch(message.channel_id);
-    const message2 = await channel.messages.fetch(message.message_id);
-    await message2.reply(
-      {
-        t: messageContent + '#' + (voiceChannel?.channel_label || ''),
-        hg: [
-          {
-            channelId: selectedChannel?.channel_id,
-            clanId: voiceChannel?.clan_id || process.env.KOMUBOTREST_CLAN_NCC_ID,
-            channelLabel: voiceChannel?.channel_label || '',
-            channelType: voiceChannel?.channel_type ?? 10,
-            s: messageContent.length,
-            e:
-              messageContent.length +
-              1 +
-              (voiceChannel?.channel_label || '').length,
-          },
-        ] as any,
-      },
-      [{ user_id: process.env.MEZON_HERE_USER_ID, s: 0, e: 5 }],
+
+    this.logger.log(
+      `Upcoming meeting room allocated: index=#${queueIndex} changed=${isRoomChanged} requested=${requestedChannel?.channel_id ?? 'none'} selected=${selectedChannel.channel_id} channel=${message.channel_id}`,
     );
+
+    const selectedLabel = selectedChannel.channel_label || '';
+    let replyText = '';
+    const hg: any[] = [];
+
+    if (isRoomChanged && requestedChannel?.channel_label) {
+      const prefix = `@here Room ${requestedChannel.channel_label} is currently in use, so our meeting room has been changed to `;
+      replyText = `${prefix}#${selectedLabel}`;
+      hg.push({
+        channelId: selectedChannel.channel_id,
+        clanId: selectedChannel.clan_id || clanId,
+        channelLabel: selectedLabel,
+        channelType: selectedChannel.channel_type ?? 10,
+        s: prefix.length,
+        e: prefix.length + 1 + selectedLabel.length,
+      });
+    } else if (isRoomChanged) {
+      const prefix = `@here The scheduled room is currently in use, so our meeting room has been changed to `;
+      replyText = `${prefix}#${selectedLabel}`;
+      hg.push({
+        channelId: selectedChannel.channel_id,
+        clanId: selectedChannel.clan_id || clanId,
+        channelLabel: selectedLabel,
+        channelType: selectedChannel.channel_type ?? 10,
+        s: prefix.length,
+        e: prefix.length + 1 + selectedLabel.length,
+      });
+    } else {
+      const prefix = `@here Our meeting room is `;
+      replyText = `${prefix}#${selectedLabel}`;
+      hg.push({
+        channelId: selectedChannel.channel_id,
+        clanId: selectedChannel.clan_id || clanId,
+        channelLabel: selectedLabel,
+        channelType: selectedChannel.channel_type ?? 10,
+        s: prefix.length,
+        e: prefix.length + 1 + selectedLabel.length,
+      });
+    }
+
+    try {
+      const channel = await this.client.channels.fetch(message.channel_id);
+      const message2 = await channel.messages.fetch(message.message_id);
+      await message2.reply(
+        {
+          t: replyText,
+          hg,
+        },
+        [{ user_id: process.env.MEZON_HERE_USER_ID, s: 0, e: 5 }],
+      );
+    } catch (error) {
+      this.voiceRoomAllocator.releaseRoomReservation(
+        clanId,
+        selectedChannel.channel_id,
+      );
+      this.logger.warn(
+        `Failed to reply upcoming meeting room for message=${message.message_id}: ${String(error)}`,
+      );
+    }
   }
 }

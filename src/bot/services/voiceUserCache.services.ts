@@ -11,7 +11,8 @@ type VoiceCacheMutation = {
 };
 
 type CacheEntry = {
-  value?: VoiceUser[];
+  value: VoiceUser[];
+  initialized: boolean;
   inFlight?: Promise<VoiceUser[]>;
   pendingMutations?: VoiceCacheMutation[];
 };
@@ -74,7 +75,7 @@ export class VoiceUsersCacheService {
     // even if that fetch returns an empty snapshot.
     if (!entry) return;
 
-    if (entry.value) {
+    if (entry.initialized) {
       this.applyMutation(entry.value, mutation);
     }
 
@@ -98,12 +99,17 @@ export class VoiceUsersCacheService {
     clanId: string,
     channelType: ChannelType,
     fetcher: () => Promise<VoiceUser[]>,
+    forceRefresh = false,
   ): Promise<VoiceUser[]> {
     const key = `${clanId}:${channelType}`;
 
     let entry = this.cache.get(key);
+    if (entry?.initialized && !forceRefresh) {
+      return entry.value;
+    }
+
     if (!entry) {
-      entry = { value: [] };
+      entry = { value: [], initialized: false };
       this.cache.set(key, entry);
     }
 
@@ -114,13 +120,16 @@ export class VoiceUsersCacheService {
     entry.inFlight = (async () => {
       try {
         const fresh = (await fetcher()) ?? [];
-        if (fresh.length > 0) {
-          entry!.pendingMutations?.forEach((mutation) =>
-            this.applyMutation(fresh, mutation),
-          );
-          entry!.value = fresh;
-        }
-        return entry!.value ?? [];
+        const snapshot = fresh.map((room) => ({
+          ...room,
+          user_ids: [...(room.user_ids ?? [])],
+        }));
+        entry!.pendingMutations?.forEach((mutation) =>
+          this.applyMutation(snapshot, mutation),
+        );
+        entry!.value = snapshot;
+        entry!.initialized = true;
+        return entry!.value;
       } catch (err) {
         this.logger.warn(`Fetch voice users failed for ${key}: ${String(err)}`);
         throw err;
@@ -140,7 +149,7 @@ export class VoiceUsersCacheService {
     }
 
     try {
-      await this.listMezonVoiceUsers(clanId);
+      await this.listMezonVoiceUsers(clanId, true);
     } catch (error) {
       this.logger.warn(
         `Voice cache initialization failed for clan=${clanId}: ${String(error)}`,
@@ -148,16 +157,17 @@ export class VoiceUsersCacheService {
     }
   }
 
-  async listMezonVoiceUsers(clanId: string) {
-    console.log('Call api list voice user')
+  async listMezonVoiceUsers(clanId: string, forceRefresh = false) {
     return this.getVoiceUsers(
       clanId,
       ChannelType.CHANNEL_TYPE_GMEET_VOICE,
       async () => {
+        this.logger.log(`Fetching voice users snapshot from API for clan=${clanId}`);
         const clan = this.client.clans.get(clanId);
         const res = await clan.listChannelVoiceUsers();
         return res?.voice_channel_users ?? [];
       },
+      forceRefresh,
     );
   }
 

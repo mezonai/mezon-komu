@@ -6,19 +6,27 @@ import { VoiceUsersCacheService } from './voiceUserCache.services';
 
 type RoomReservationMap = Map<string, number>;
 type HolderReservationMap = Map<string, { channelId: string; expiresAt: number }>;
+type RoomSequenceEntry = { count: number; expiresAt: number };
 type VoiceChannelUser = {
   channel_id: string;
   user_ids?: string[];
+};
+
+export type EventRoomAllocationResult = {
+  selectedChannel: ChannelMezon | null;
+  requestedChannel: ChannelMezon | null;
+  isRoomChanged: boolean;
+  queueIndex: number;
 };
 
 @Injectable()
 export class VoiceRoomAllocatorService {
   private readonly logger = new Logger(VoiceRoomAllocatorService.name);
   private readonly DEFAULT_ROOM_HOLD_MS = 5000;
-  private readonly LOCK_WAIT_MS = 20;
-  private readonly clanAllocationLocks = new Set<string>();
+  private readonly clanAllocationQueues = new Map<string, Promise<void>>();
   private readonly roomReservations = new Map<string, RoomReservationMap>();
   private readonly holderReservations = new Map<string, HolderReservationMap>();
+  private readonly roomAllocationSequences = new Map<string, RoomSequenceEntry>();
 
   constructor(
     @InjectRepository(ChannelMezon)
@@ -26,15 +34,58 @@ export class VoiceRoomAllocatorService {
     private voiceUsersService: VoiceUsersCacheService,
   ) {}
 
-  private async acquireClanAllocationLock(clanId: string) {
-    while (this.clanAllocationLocks.has(clanId)) {
-      await new Promise((resolve) => setTimeout(resolve, this.LOCK_WAIT_MS));
+  private async runWithClanAllocationLock<T>(
+    clanId: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const previous =
+      this.clanAllocationQueues.get(clanId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.clanAllocationQueues.set(clanId, tail);
+
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.clanAllocationQueues.get(clanId) === tail) {
+        this.clanAllocationQueues.delete(clanId);
+      }
     }
-    this.clanAllocationLocks.add(clanId);
   }
 
-  private releaseClanAllocationLock(clanId: string) {
-    this.clanAllocationLocks.delete(clanId);
+  private cleanupExpiredSequences(now = Date.now()) {
+    this.roomAllocationSequences.forEach((entry, key) => {
+      if (entry.expiresAt <= now) {
+        this.roomAllocationSequences.delete(key);
+      }
+    });
+  }
+
+  private nextRoomAllocationIndex(
+    clanId: string,
+    channelId: string,
+    holdMs: number,
+    isFirstClaim: boolean,
+  ): number {
+    const now = Date.now();
+    this.cleanupExpiredSequences(now);
+    const key = `${clanId}:${channelId}`;
+    const existing = this.roomAllocationSequences.get(key);
+    if (isFirstClaim || !existing || existing.expiresAt <= now) {
+      this.roomAllocationSequences.set(key, {
+        count: 1,
+        expiresAt: now + holdMs,
+      });
+      return 1;
+    }
+    existing.count += 1;
+    existing.expiresAt = Math.max(existing.expiresAt, now + holdMs);
+    return existing.count;
   }
 
   private cleanupExpiredReservations(clanId: string) {
@@ -125,6 +176,27 @@ export class VoiceRoomAllocatorService {
     this.roomReservations.set(clanId, clanRoomReservations);
   }
 
+  releaseRoomReservation(clanId: string, channelId: string) {
+    if (!clanId || !channelId) return;
+    const clanRoomReservations = this.roomReservations.get(clanId);
+    clanRoomReservations?.delete(channelId);
+    if (clanRoomReservations && !clanRoomReservations.size) {
+      this.roomReservations.delete(clanId);
+    }
+
+    const clanHolderReservations = this.holderReservations.get(clanId);
+    if (clanHolderReservations) {
+      clanHolderReservations.forEach((reservation, holderId) => {
+        if (reservation.channelId === channelId) {
+          clanHolderReservations.delete(holderId);
+        }
+      });
+      if (!clanHolderReservations.size) {
+        this.holderReservations.delete(clanId);
+      }
+    }
+  }
+
   pickRandomPreferredChannel(listVoiceChannelAvalable: ChannelMezon[]) {
     const listType10 = listVoiceChannelAvalable.filter(
       (item) => item.channel_type === 10,
@@ -144,16 +216,16 @@ export class VoiceRoomAllocatorService {
     return null;
   }
 
-  async getAvailableVoiceChannels(clanId: string) {
+  private async getVoiceChannelsState(clanId: string) {
     let listChannelVoiceUsers: VoiceChannelUser[] = [];
     try {
       listChannelVoiceUsers = await this.voiceUsersService.listMezonVoiceUsers(clanId);
     } catch (error) {
       this.logger.warn(`listMezonVoiceUsers failed for clan=${clanId}: ${String(error)}`);
-      return [];
+      return { allVoiceChannels: [], availableVoiceChannels: [] };
     }
 
-    const listVoiceChannel = await this.channelRepository.find({
+    const allVoiceChannels = await this.channelRepository.find({
       where: {
         channel_type: In([4, 10]),
         clan_id: clanId,
@@ -170,20 +242,95 @@ export class VoiceRoomAllocatorService {
         .map((item) => `${item.channel_id}:${this.getVoiceUserIds(item).length}`)
         .join(',')}`,
     );
-    return listVoiceChannel.filter(
+    const availableVoiceChannels = allVoiceChannels.filter(
       (item) =>
         !listVoiceChannelIdUsed.has(item.channel_id) &&
         !this.isRoomReserved(clanId, item.channel_id),
     );
+    return { allVoiceChannels, availableVoiceChannels };
+  }
+
+  async getAvailableVoiceChannels(clanId: string) {
+    const { availableVoiceChannels } = await this.getVoiceChannelsState(clanId);
+    return availableVoiceChannels;
+  }
+
+  async allocateRoomForEvent(
+    clanId: string,
+    preferredChannelIds?: string[],
+    holdMs = this.DEFAULT_ROOM_HOLD_MS,
+  ): Promise<EventRoomAllocationResult> {
+    return this.runWithClanAllocationLock(clanId, async () => {
+      const { allVoiceChannels, availableVoiceChannels } =
+        await this.getVoiceChannelsState(clanId);
+      const normalizedPreferredIds = (preferredChannelIds ?? []).filter(Boolean);
+
+      let requestedChannel: ChannelMezon | null = null;
+      for (const preferredId of normalizedPreferredIds) {
+        const matched = allVoiceChannels.find(
+          (item) => item.channel_id === preferredId,
+        );
+        if (matched) {
+          requestedChannel = matched;
+          break;
+        }
+      }
+
+      let selectedChannel: ChannelMezon | null = null;
+      let isRoomChanged = false;
+      let queueIndex = 1;
+
+      if (requestedChannel) {
+        const matchedAvailable = availableVoiceChannels.find(
+          (item) => item.channel_id === requestedChannel.channel_id,
+        );
+        if (matchedAvailable) {
+          selectedChannel = matchedAvailable;
+          isRoomChanged = false;
+          queueIndex = this.nextRoomAllocationIndex(
+            clanId,
+            requestedChannel.channel_id,
+            holdMs,
+            true,
+          );
+        } else {
+          isRoomChanged = true;
+          queueIndex = this.nextRoomAllocationIndex(
+            clanId,
+            requestedChannel.channel_id,
+            holdMs,
+            false,
+          );
+          selectedChannel = this.pickRandomPreferredChannel(
+            availableVoiceChannels,
+          );
+        }
+      } else {
+        selectedChannel = this.pickRandomPreferredChannel(
+          availableVoiceChannels,
+        );
+      }
+
+      if (selectedChannel?.channel_id) {
+        this.reserveRoom(clanId, selectedChannel.channel_id, holdMs);
+      }
+
+      return {
+        selectedChannel,
+        requestedChannel,
+        isRoomChanged,
+        queueIndex,
+      };
+    });
   }
 
   async allocatePreferredRoom(
     clanId: string,
     holderId?: string,
     holdMs = this.DEFAULT_ROOM_HOLD_MS,
+    preferredChannelIds?: string[],
   ) {
-    await this.acquireClanAllocationLock(clanId);
-    try {
+    return this.runWithClanAllocationLock(clanId, async () => {
       let previousChannelId: string | undefined;
       if (holderId) {
         const existingReservation = this.getHolderReservation(clanId, holderId);
@@ -194,23 +341,36 @@ export class VoiceRoomAllocatorService {
       }
 
       const listVoiceChannelAvalable = await this.getAvailableVoiceChannels(clanId);
-      const listVoiceChannelPreferred =
-        previousChannelId && listVoiceChannelAvalable.length > 1
-          ? listVoiceChannelAvalable.filter(
-              (item) => item.channel_id !== previousChannelId,
-            )
-          : listVoiceChannelAvalable;
-      const selectedChannel = this.pickRandomPreferredChannel(
-        listVoiceChannelPreferred.length
-          ? listVoiceChannelPreferred
-          : listVoiceChannelAvalable,
-      );
+      const normalizedPreferredIds = (preferredChannelIds ?? []).filter(Boolean);
+      let selectedChannel: ChannelMezon | null = null;
+      for (const preferredId of normalizedPreferredIds) {
+        const matched = listVoiceChannelAvalable.find(
+          (item) => item.channel_id === preferredId,
+        );
+        if (matched) {
+          selectedChannel = matched;
+          break;
+        }
+      }
+
+      if (!selectedChannel) {
+        const listVoiceChannelPreferred =
+          previousChannelId && listVoiceChannelAvalable.length > 1
+            ? listVoiceChannelAvalable.filter(
+                (item) => item.channel_id !== previousChannelId,
+              )
+            : listVoiceChannelAvalable;
+        selectedChannel = this.pickRandomPreferredChannel(
+          listVoiceChannelPreferred.length
+            ? listVoiceChannelPreferred
+            : listVoiceChannelAvalable,
+        );
+      }
+
       if (selectedChannel?.channel_id) {
         this.reserveRoom(clanId, selectedChannel.channel_id, holdMs, holderId);
       }
       return selectedChannel;
-    } finally {
-      this.releaseClanAllocationLock(clanId);
-    }
+    });
   }
 }
