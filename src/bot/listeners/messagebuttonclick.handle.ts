@@ -132,6 +132,59 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
   private processingButtons = new Map<string, boolean>();
   private processingQuizMessages = new Set<string>();
   private processingDailyMessages = new Set<string>();
+  private quizUpdateQueue: Promise<void> = Promise.resolve();
+  private lastQuizUpdateAt = 0;
+
+  private enqueueQuizMessageUpdate(
+    channelDmId: string,
+    messageId: string,
+    embed: any[],
+  ) {
+    this.quizUpdateQueue = this.quizUpdateQueue
+      .then(async () => {
+        const minIntervalMs = 1200;
+        const waitMs = Math.max(
+          0,
+          minIntervalMs - (Date.now() - this.lastQuizUpdateAt),
+        );
+        if (waitMs > 0) {
+          await sleep(waitMs);
+        }
+
+        let dmChannel: any;
+        const channel = await this.client.channels.fetch(channelDmId);
+        if (channel.id === '0' || !channel.id) {
+          const dmClan = this.client.clans.get('0');
+          dmChannel = await dmClan.channels.fetch(channelDmId);
+        } else {
+          dmChannel = channel;
+        }
+        const message = await dmChannel.messages.fetch(messageId);
+
+        const retryDelaysMs = [1500, 3000];
+        for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+          this.lastQuizUpdateAt = Date.now();
+          try {
+            await message.update({ embed });
+            return;
+          } catch (updateError) {
+            if (updateError?.code === 8 && attempt < retryDelaysMs.length) {
+              await sleep(retryDelaysMs[attempt]);
+              continue;
+            }
+            throw updateError;
+          }
+        }
+      })
+      .catch((updateError) => {
+        console.warn(
+          '[handleAnswerQuestionWFH] Failed to update quiz message:',
+          channelDmId,
+          messageId,
+          updateError,
+        );
+      });
+  }
 
   @OnEvent(Events.MessageButtonClicked)
   async hanndleButtonForm(data) {
@@ -387,40 +440,7 @@ export class MessageButtonClickedEvent extends BaseHandleEvent {
         },
       ];
       this.messageQueue.addMessage(messageToUser);
-      try {
-        let dmChannel: any;
-        const channel = await this.client.channels.fetch(channelDmId);
-        if (channel.id === '0' || !channel.id) {
-          const dmClan = this.client.clans.get('0');
-          dmChannel = await dmClan.channels.fetch(channelDmId);
-        } else {
-          dmChannel = channel;
-        }
-        const message = await dmChannel.messages.fetch(data.message_id);
-        const retryDelaysMs = [1000, 2000];
-        for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
-          try {
-            await message.update({ embed });
-            break;
-          } catch (updateError) {
-            if (
-              updateError?.code === 8 &&
-              attempt < retryDelaysMs.length
-            ) {
-              await sleep(retryDelaysMs[attempt]);
-              continue;
-            }
-            throw updateError;
-          }
-        }
-      } catch (updateError) {
-        console.warn(
-          '[handleAnswerQuestionWFH] Failed to update quiz message:',
-          channelDmId,
-          data.message_id,
-          updateError,
-        );
-      }
+      this.enqueueQuizMessageUpdate(channelDmId, data.message_id, embed);
     } catch (error) {
       this.processingQuizMessages.delete(quizKey);
       await this.userRepository.update(
