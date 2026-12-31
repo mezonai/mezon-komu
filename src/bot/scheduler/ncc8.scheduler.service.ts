@@ -140,6 +140,11 @@ export class Ncc8SchedulerService {
     }
 
     try {
+      const countdownPath = this.ncc8Service.getCountdownFilePath();
+      if (countdownPath) {
+        await this.ncc8Service.encodeAndWait(countdownPath);
+      }
+
       const latestNcc8 = await this.findActiveNcc8();
       if (latestNcc8?.url) {
         await this.ncc8Service.encodeAhead(
@@ -150,6 +155,51 @@ export class Ncc8SchedulerService {
     } catch (error) {
       console.error(
         '[Ncc8Scheduler] Could not encode NCC8 ahead of time:',
+        error,
+      );
+    }
+  }
+
+  @Cron('28 11 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  async ncc8CountdownScheduler() {
+    const vietnamDate = new Date(Date.now() + 7 * 60 * 60 * 1000);
+    if (
+      !this.ncc8ScheduleConfigService.isPlaybackWeekday(
+        vietnamDate.getUTCDay(),
+      )
+    ) {
+      return;
+    }
+
+    console.log(
+      `[Ncc8Scheduler] ncc8CountdownScheduler triggered at ${new Date().toISOString()}`,
+    );
+    try {
+      const latestNcc8 = await this.findActiveNcc8();
+
+      if (!latestNcc8?.url) {
+        console.warn('[Ncc8Scheduler] No active NCC8 found in database.');
+        return;
+      }
+
+      console.log('[Ncc8Scheduler] Starting 2m countdown before latest NCC8:', {
+        id: latestNcc8.id,
+        ncc8Id: latestNcc8.ncc8Id,
+        url: latestNcc8.url.split('?')[0],
+      });
+
+      const result = await this.ncc8Service.playNcc8WithCountdown(
+        latestNcc8.url,
+        latestNcc8.channelId,
+        { alignTo1130Strict: true },
+      );
+      console.log(
+        '[Ncc8Scheduler] Scheduled countdown initiated:',
+        result,
+      );
+    } catch (error) {
+      console.error(
+        '[Ncc8Scheduler] Error during scheduled NCC8 countdown:',
         error,
       );
     }
@@ -181,9 +231,15 @@ export class Ncc8SchedulerService {
         url: latestNcc8.url.split('?')[0],
       });
 
-      await this.ncc8Service.stopNcc8();
-      await this.ncc8Service.playNcc8(latestNcc8.url, latestNcc8.channelId);
-      console.log('[Ncc8Scheduler] Scheduled playNcc8 initiated successfully.');
+      const result = await this.ncc8Service.playNcc8(
+        latestNcc8.url,
+        latestNcc8.channelId,
+        { skipIfAlreadyPlaying: true },
+      );
+      console.log(
+        '[Ncc8Scheduler] Scheduled playNcc8 initiated successfully:',
+        result,
+      );
     } catch (error) {
       console.error('[Ncc8Scheduler] Error during scheduled NCC8 playback:', error);
     }

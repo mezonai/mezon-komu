@@ -1,21 +1,48 @@
 import { MediaPreparer, StreamPipeline } from './media-preparer';
-import { WhipMediaPublisher } from './whip-media-publisher';
+import { WhipMediaPublisher, WhipMediaSource } from './whip-media-publisher';
 
 export type WorkerCommand =
   | { type: 'encode'; playUrl: string }
-  | { type: 'prepare'; playUrl: string }
+  | {
+      type: 'prepare';
+      playUrl: string;
+      startOffsetSec?: number;
+      hasQueuedNext?: boolean;
+    }
   | { type: 'publish'; whipUrl: string; token: string }
+  | {
+      type: 'switch';
+      playUrl: string;
+      startOffsetSec?: number;
+      hasQueuedNext?: boolean;
+    }
+  | { type: 'finish_eof' }
   | { type: 'stop' };
 
 export type WorkerEvent =
   | { type: 'prepared'; hasVideo: boolean }
   | { type: 'started' }
+  | { type: 'source_ended' }
+  | { type: 'switched'; playUrl: string; hasVideo: boolean }
   | { type: 'ended'; error?: string }
   | { type: 'stopped' }
-  | { type: 'error'; action: 'prepare' | 'publish'; message: string };
+  | {
+      type: 'error';
+      action: 'prepare' | 'publish' | 'switch';
+      message: string;
+      statusCode?: number;
+    };
+
+const SOURCE_ENDED_WAIT_TIMEOUT_MS = 15_000;
 
 let pipeline: StreamPipeline | undefined;
 let publisher: WhipMediaPublisher | undefined;
+let pendingStartOffsetSec = 0;
+let hasQueuedNext = false;
+let pendingSourceEndedResolve:
+  | ((source: WhipMediaSource | null) => void)
+  | undefined;
+let pendingSourceEndedTimer: NodeJS.Timeout | undefined;
 let shuttingDown = false;
 
 function emit(event: WorkerEvent): void {
@@ -24,11 +51,33 @@ function emit(event: WorkerEvent): void {
   }
 }
 
+function extractStatusCode(err: unknown): number | undefined {
+  const anyErr = err as any;
+  const code = anyErr?.response?.status ?? anyErr?.statusCode ?? anyErr?.status;
+  return typeof code === 'number' ? code : undefined;
+}
+
+function settlePendingSourceEnded(source: WhipMediaSource | null): boolean {
+  if (pendingSourceEndedTimer) {
+    clearTimeout(pendingSourceEndedTimer);
+    pendingSourceEndedTimer = undefined;
+  }
+  const resolve = pendingSourceEndedResolve;
+  pendingSourceEndedResolve = undefined;
+  if (resolve) {
+    resolve(source);
+    return true;
+  }
+  return false;
+}
+
 async function cleanupResources(): Promise<void> {
+  settlePendingSourceEnded(null);
   const activePublisher = publisher;
   const activePipeline = pipeline;
   publisher = undefined;
   pipeline = undefined;
+  hasQueuedNext = false;
 
   if (activePublisher) {
     try {
@@ -69,6 +118,8 @@ process.on('message', async (msg: WorkerCommand) => {
     if (shuttingDown) return;
     try {
       pipeline = await MediaPreparer.openPipeline(msg.playUrl);
+      pendingStartOffsetSec = Math.max(0, msg.startOffsetSec ?? 0);
+      hasQueuedNext = !!msg.hasQueuedNext;
       if (shuttingDown) {
         await pipeline.cleanup().catch(() => undefined);
         pipeline = undefined;
@@ -77,7 +128,12 @@ process.on('message', async (msg: WorkerCommand) => {
       emit({ type: 'prepared', hasVideo: pipeline.hasVideo });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      emit({ type: 'error', action: 'prepare', message });
+      emit({
+        type: 'error',
+        action: 'prepare',
+        message,
+        statusCode: extractStatusCode(err),
+      });
       await cleanupResources();
       process.exit(1);
     }
@@ -101,14 +157,39 @@ process.on('message', async (msg: WorkerCommand) => {
       token: msg.token,
       audioStream: activePipeline.audioStream,
       videoStream: activePipeline.videoStream,
+      startOffsetSec: pendingStartOffsetSec,
+      cleanup: activePipeline.cleanup,
+      onSourceEnded: async () => {
+        if (shuttingDown || !hasQueuedNext) {
+          return null;
+        }
+        hasQueuedNext = false;
+        console.log(
+          '[Ncc8Worker] Current source ended; requesting next track from parent for seamless switch...',
+        );
+        return new Promise<WhipMediaSource | null>((resolve) => {
+          pendingSourceEndedResolve = resolve;
+          pendingSourceEndedTimer = setTimeout(() => {
+            console.warn(
+              '[Ncc8Worker] Timed out waiting for next track after source_ended.',
+            );
+            settlePendingSourceEnded(null);
+          }, SOURCE_ENDED_WAIT_TIMEOUT_MS);
+          emit({ type: 'source_ended' });
+        });
+      },
       onEnded: (error) => {
+        settlePendingSourceEnded(null);
         if (publisher === activePublisher) {
           publisher = undefined;
         }
-        if (pipeline === activePipeline) {
-          pipeline = undefined;
-        }
-        void activePipeline.cleanup().finally(() => {
+        const remainingPipeline = pipeline;
+        pipeline = undefined;
+        hasQueuedNext = false;
+        const cleanupPromise = remainingPipeline
+          ? remainingPipeline.cleanup().catch(() => undefined)
+          : Promise.resolve();
+        void cleanupPromise.finally(() => {
           if (!shuttingDown) {
             emit({
               type: 'ended',
@@ -128,10 +209,66 @@ process.on('message', async (msg: WorkerCommand) => {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      emit({ type: 'error', action: 'publish', message });
+      emit({
+        type: 'error',
+        action: 'publish',
+        message,
+        statusCode: extractStatusCode(err),
+      });
       await cleanupResources();
       process.exit(1);
     }
+    return;
+  }
+
+  if (msg.type === 'switch') {
+    if (shuttingDown || !publisher) {
+      emit({
+        type: 'error',
+        action: 'switch',
+        message: 'No active publisher to switch source.',
+      });
+      return;
+    }
+
+    try {
+      const nextPipeline = await MediaPreparer.openPipeline(msg.playUrl);
+      if (shuttingDown || !publisher) {
+        await nextPipeline.cleanup().catch(() => undefined);
+        return;
+      }
+      hasQueuedNext = !!msg.hasQueuedNext;
+      pipeline = nextPipeline;
+      const nextSource: WhipMediaSource = {
+        audioStream: nextPipeline.audioStream,
+        videoStream: nextPipeline.videoStream,
+        startOffsetSec: Math.max(0, msg.startOffsetSec ?? 0),
+        cleanup: nextPipeline.cleanup,
+      };
+      if (!settlePendingSourceEnded(nextSource)) {
+        publisher.replaceSource(nextSource);
+      }
+      emit({
+        type: 'switched',
+        playUrl: msg.playUrl,
+        hasVideo: nextPipeline.hasVideo,
+      });
+    } catch (err) {
+      settlePendingSourceEnded(null);
+      const message = err instanceof Error ? err.message : String(err);
+      emit({
+        type: 'error',
+        action: 'switch',
+        message,
+        statusCode: extractStatusCode(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'finish_eof') {
+    hasQueuedNext = false;
+    settlePendingSourceEnded(null);
     return;
   }
 
@@ -161,4 +298,3 @@ process.on('unhandledRejection', (reason) => {
   console.error('[Ncc8Worker] Unhandled rejection:', reason);
   void shutdown(1);
 });
-

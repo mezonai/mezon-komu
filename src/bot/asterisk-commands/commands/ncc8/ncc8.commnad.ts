@@ -62,6 +62,8 @@ export class Ncc8Command extends CommandMessage {
     switch (args[0]) {
       case 'play':
         return this.handlePlay(args, message);
+      case 'playcd':
+        return this.handlePlayCountdown(args, message);
       case 'stop':
         return this.handleStop();
       case 'add':
@@ -78,41 +80,23 @@ export class Ncc8Command extends CommandMessage {
   }
 
   private async handlePlay(args: string[], message: ChannelMessage) {
-    const ncc8Id = args[1] ? Number(args[1]) : undefined;
-
-    if (args[1] && (!Number.isInteger(ncc8Id) || ncc8Id <= 0)) {
-      return this.replyText('❌ NCC8 ID must be a positive integer.', message);
-    }
-
-    const ncc8 = await this.ncc8Data.findOne({
-      where: args[1] ? { ncc8Id, isActive: true } : { isActive: true },
-      order: args[1]
-        ? { id: 'DESC' }
-        : { ncc8Id: 'DESC', id: 'DESC' },
-    });
-
-    console.log('[Ncc8Command] handlePlay found entry:', {
-      requestedId: args[1],
-      found: !!ncc8,
-      id: ncc8?.id,
-      ncc8Id: ncc8?.ncc8Id,
-      url: ncc8?.url?.split('?')[0],
-      hasSignature: !!ncc8?.url?.includes('?'),
-    });
-
-    if (!ncc8?.url) {
-      const notFoundMessage = args[1]
-        ? `❌ NCC8 ${ncc8Id} not found.`
-        : '❌ No active NCC8 found.';
-      return this.replyText(notFoundMessage, message);
+    const ncc8 = await this.resolvePlayTarget(args[1], message);
+    if ('reply' in ncc8) {
+      return ncc8.reply;
     }
 
     const textContent = 'Go to #ncc8-radio';
 
     try {
       console.log(`[Ncc8Command] Calling ncc8Service.playNcc8...`);
-      await this.ncc8Service.playNcc8(ncc8.url, ncc8.channelId);
-      console.log(`[Ncc8Command] ncc8Service.playNcc8 completed.`);
+      const result = await this.ncc8Service.playNcc8(ncc8.url, ncc8.channelId);
+      console.log(`[Ncc8Command] ncc8Service.playNcc8 completed:`, result);
+      if (result.status === 'waiting_conflict') {
+        return this.replyText(
+          `⏳ Phòng #ncc8-radio đang có người stream (409 Conflict). Bot đang tự động chờ để phát NCC8 ${ncc8.ncc8Id} ngay khi phòng trống.`,
+          message,
+        );
+      }
     } catch (error) {
       console.error('[Ncc8Command] Failed to publish NCC8 through SFU:', error);
       return this.replyText(
@@ -136,6 +120,98 @@ export class Ncc8Command extends CommandMessage {
       },
       message,
     );
+  }
+
+  private async handlePlayCountdown(args: string[], message: ChannelMessage) {
+    const ncc8 = await this.resolvePlayTarget(args[1], message);
+    if ('reply' in ncc8) {
+      return ncc8.reply;
+    }
+
+    const textContent = 'Go to #ncc8-radio';
+
+    try {
+      console.log(`[Ncc8Command] Calling ncc8Service.playNcc8WithCountdown...`);
+      const result = await this.ncc8Service.playNcc8WithCountdown(
+        ncc8.url,
+        ncc8.channelId,
+        { alignTo1130IfBeforeWindow: true },
+      );
+      console.log(
+        `[Ncc8Command] ncc8Service.playNcc8WithCountdown completed:`,
+        result,
+      );
+      if (result.status === 'waiting_conflict') {
+        return this.replyText(
+          `⏳ Phòng #ncc8-radio đang có người stream (409 Conflict). Bot đang tự động chờ để phát countdown + NCC8 ${ncc8.ncc8Id} ngay khi phòng trống.`,
+          message,
+        );
+      }
+    } catch (error) {
+      console.error(
+        '[Ncc8Command] Failed to publish NCC8 countdown through SFU:',
+        error,
+      );
+      return this.replyText(
+        `❌ Cannot connect NCC8 to the Mezon SFU: ${(error as any)?.message || error}`,
+        message,
+      );
+    }
+    return this.replyMessageGenerate(
+      {
+        messageContent: textContent,
+        hg: [
+          {
+            channelId: this.clientConfigService.ncc8ChannelId,
+            clanId: this.clientConfigService.clandNccId,
+            channelLabel: 'ncc8-radio',
+            channelType: 6,
+            s: 6,
+            e: textContent.length + 1,
+          },
+        ],
+      },
+      message,
+    );
+  }
+
+  private async resolvePlayTarget(
+    rawId: string | undefined,
+    message: ChannelMessage,
+  ): Promise<Ncc8 | { reply: any }> {
+    const ncc8Id = rawId ? Number(rawId) : undefined;
+
+    if (rawId && (!Number.isInteger(ncc8Id) || ncc8Id <= 0)) {
+      return {
+        reply: this.replyText(
+          '❌ NCC8 ID must be a positive integer.',
+          message,
+        ),
+      };
+    }
+
+    const ncc8 = await this.ncc8Data.findOne({
+      where: rawId ? { ncc8Id, isActive: true } : { isActive: true },
+      order: rawId ? { id: 'DESC' } : { ncc8Id: 'DESC', id: 'DESC' },
+    });
+
+    console.log('[Ncc8Command] resolvePlayTarget found entry:', {
+      requestedId: rawId,
+      found: !!ncc8,
+      id: ncc8?.id,
+      ncc8Id: ncc8?.ncc8Id,
+      url: ncc8?.url?.split('?')[0],
+      hasSignature: !!ncc8?.url?.includes('?'),
+    });
+
+    if (!ncc8?.url) {
+      const notFoundMessage = rawId
+        ? `❌ NCC8 ${ncc8Id} not found.`
+        : '❌ No active NCC8 found.';
+      return { reply: this.replyText(notFoundMessage, message) };
+    }
+
+    return ncc8;
   }
 
   private async handleStop() {
@@ -467,7 +543,8 @@ export class Ncc8Command extends CommandMessage {
   private replyHelp(message: ChannelMessage) {
     const messageContent =
       'Commands:\n' +
-      '*ncc8 play ID\n' +
+      '*ncc8 play [ID]\n' +
+      '*ncc8 playcd [ID] (countdown 2m + play)\n' +
       '*ncc8 add ID [URL] (attach a file or provide a URL)\n' +
       '*ncc8 playlist\n' +
       '*ncc8 playlist inactive\n' +

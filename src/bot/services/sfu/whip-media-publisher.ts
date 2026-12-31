@@ -24,11 +24,21 @@ const CATCH_UP_PACE_MS = 4;
 const SILENCE_OPUS_PACKET = Buffer.from([0xf8, 0xff, 0xfe]);
 const SILENCE_SAMPLES = 960;
 
+export interface WhipMediaSource {
+  audioStream: NodeJS.ReadableStream;
+  videoStream?: NodeJS.ReadableStream;
+  startOffsetSec?: number;
+  cleanup?: () => Promise<void>;
+}
+
 export interface WhipMediaPublisherOptions {
   whipUrl: string;
   token: string;
   audioStream: NodeJS.ReadableStream;
   videoStream?: NodeJS.ReadableStream;
+  startOffsetSec?: number;
+  cleanup?: () => Promise<void>;
+  onSourceEnded?: () => Promise<WhipMediaSource | null>;
   onEnded?: (error?: Error) => void;
 }
 
@@ -44,12 +54,27 @@ export class WhipMediaPublisher {
   private lastAudioSequenceNumber?: number;
   private lastAudioTimestamp?: number;
   private readonly abortController = new AbortController();
+  private currentSourceAbort?: AbortController;
+  private pendingSwap?: WhipMediaSource;
+  private activeSourceCleanup?: () => Promise<void>;
   private stopping = false;
   private finished = false;
   private audioStarted = false;
   private audioFinished = false;
 
   constructor(private readonly options: WhipMediaPublisherOptions) {}
+
+  replaceSource(nextSource: WhipMediaSource): void {
+    if (this.stopping || this.finished) {
+      void nextSource.cleanup?.().catch(() => undefined);
+      return;
+    }
+    if (this.pendingSwap?.cleanup) {
+      void this.pendingSwap.cleanup().catch(() => undefined);
+    }
+    this.pendingSwap = nextSource;
+    this.currentSourceAbort?.abort();
+  }
 
   async start(): Promise<void> {
     if (!this.options.token.trim()) {
@@ -231,7 +256,13 @@ export class WhipMediaPublisher {
   async close(): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
+    this.currentSourceAbort?.abort();
     this.abortController.abort();
+    if (this.pendingSwap?.cleanup) {
+      const pendingCleanup = this.pendingSwap.cleanup;
+      this.pendingSwap = undefined;
+      void pendingCleanup().catch(() => undefined);
+    }
 
     // 0. If no WHIP resourceUrl exists to DELETE cleanly, send brief silence to avoid looping last frame
     if (
@@ -343,14 +374,9 @@ export class WhipMediaPublisher {
     this.lastAudioSequenceNumber = sequenceNumber;
     this.lastAudioTimestamp = timestamp;
 
-    const videoReader =
-      this.videoTrack && this.options.videoStream
-        ? new H264AccessUnitReader(this.options.videoStream)
-        : null;
-    const videoSender =
-      this.videoTrack && this.options.videoStream
-        ? new H264RtpSender(this.videoTrack, undefined, undefined, this.videoSsrc)
-        : null;
+    const videoSender = this.videoTrack
+      ? new H264RtpSender(this.videoTrack, undefined, undefined, this.videoSsrc)
+      : null;
     let videoTime = 0;
     let keyframeFound = false;
 
@@ -360,79 +386,183 @@ export class WhipMediaPublisher {
     let maxLagMs = 0;
     let lastProgressLog = Date.now();
 
-    // Decoupled in-memory producer queues (Mezube high-performance architecture)
-    // Reading from disk is done asynchronously in the background so that
-    // the real-time RTP sending loop is NEVER blocked by disk I/O.
     interface QueuedAudio {
       payload: Buffer;
       duration: number;
     }
-    const audioQueue: QueuedAudio[] = [];
-    let audioProducerDone = false;
-    let audioProducerError: any = null;
-
-    const runAudioProducer = async () => {
-      try {
-        for await (const payload of readOggOpusPackets(this.options.audioStream)) {
-          if (this.abortController.signal.aborted) break;
-          const duration = getOpusDurationSamples(payload);
-          audioQueue.push({ payload, duration });
-          while (audioQueue.length >= 300 && !this.abortController.signal.aborted) {
-            await delay(15, undefined, { signal: this.abortController.signal });
-          }
-        }
-      } catch (err) {
-        if (!this.abortController.signal.aborted) {
-          audioProducerError = err;
-        }
-      } finally {
-        audioProducerDone = true;
-      }
-    };
-
     interface QueuedVideo {
       data: Buffer;
       isKeyframe: boolean;
     }
-    const videoQueue: QueuedVideo[] = [];
+
+    let audioQueue: QueuedAudio[] = [];
+    let audioProducerDone = false;
+    let audioProducerError: any = null;
+    let videoQueue: QueuedVideo[] = [];
     let videoProducerDone = false;
     let videoProducerError: any = null;
+    let audioWorker: Promise<void> = Promise.resolve();
+    let videoWorker: Promise<void> = Promise.resolve();
 
-    const runVideoProducer = async () => {
-      if (!videoReader) {
-        videoProducerDone = true;
-        return;
+    const createLinkedAbort = (): AbortController => {
+      const child = new AbortController();
+      if (this.abortController.signal.aborted) {
+        child.abort();
+      } else {
+        this.abortController.signal.addEventListener(
+          'abort',
+          () => child.abort(),
+          { once: true },
+        );
       }
-      try {
-        while (!this.abortController.signal.aborted) {
-          const frame = await videoReader.readFrame();
-          if (!frame) break;
-          videoQueue.push(frame);
-          while (videoQueue.length >= 180 && !this.abortController.signal.aborted) {
-            await delay(15, undefined, { signal: this.abortController.signal });
+      return child;
+    };
+
+    const startProducers = (source: WhipMediaSource) => {
+      const sourceAbort = createLinkedAbort();
+      this.currentSourceAbort = sourceAbort;
+      this.activeSourceCleanup = source.cleanup;
+      const signal = sourceAbort.signal;
+
+      audioQueue = [];
+      videoQueue = [];
+      audioProducerDone = false;
+      audioProducerError = null;
+      videoProducerDone = false;
+      videoProducerError = null;
+      realAudioSamples = 0;
+      videoTime = 0;
+      keyframeFound = false;
+
+      const startOffsetSec = Math.max(0, source.startOffsetSec ?? 0);
+      const skipSamples = Math.round(startOffsetSec * OPUS_CLOCK_RATE);
+      const skipFrames = Math.round(startOffsetSec * VIDEO_FPS);
+
+      const videoReader =
+        this.videoTrack && source.videoStream
+          ? new H264AccessUnitReader(source.videoStream)
+          : null;
+
+      audioWorker = (async () => {
+        try {
+          let skippedSamples = 0;
+          for await (const payload of readOggOpusPackets(source.audioStream)) {
+            if (signal.aborted) break;
+            const duration = getOpusDurationSamples(payload);
+            if (skippedSamples < skipSamples) {
+              skippedSamples += duration;
+              continue;
+            }
+            audioQueue.push({ payload, duration });
+            while (audioQueue.length >= 300 && !signal.aborted) {
+              await delay(15, undefined, { signal });
+            }
           }
+        } catch (err) {
+          if (!signal.aborted) {
+            audioProducerError = err;
+          }
+        } finally {
+          audioProducerDone = true;
         }
-      } catch (err) {
-        if (!this.abortController.signal.aborted) {
-          videoProducerError = err;
+      })();
+
+      videoWorker = (async () => {
+        if (!videoReader) {
+          videoProducerDone = true;
+          return;
         }
-      } finally {
-        videoProducerDone = true;
+        try {
+          let skippedFrames = 0;
+          while (!signal.aborted) {
+            const frame = await videoReader.readFrame();
+            if (!frame) break;
+            if (skippedFrames < skipFrames) {
+              skippedFrames++;
+              continue;
+            }
+            videoQueue.push(frame);
+            while (videoQueue.length >= 180 && !signal.aborted) {
+              await delay(15, undefined, { signal });
+            }
+          }
+        } catch (err) {
+          if (!signal.aborted) {
+            videoProducerError = err;
+          }
+        } finally {
+          videoProducerDone = true;
+        }
+      })();
+    };
+
+    const stopCurrentSource = async () => {
+      this.currentSourceAbort?.abort();
+      const cleanup = this.activeSourceCleanup;
+      this.activeSourceCleanup = undefined;
+      if (cleanup) {
+        await cleanup().catch(() => undefined);
+      }
+      await Promise.allSettled([audioWorker, videoWorker]);
+    };
+
+    const activateSource = async (
+      source: WhipMediaSource,
+      isHotSwap: boolean,
+    ) => {
+      if (isHotSwap) {
+        console.log(
+          `[WhipMediaPublisher] Hot-swapping media source (hasVideo=${!!source.videoStream}, offset=${(source.startOffsetSec ?? 0).toFixed(1)}s)...`,
+        );
+        await stopCurrentSource();
+      }
+
+      startProducers(source);
+
+      const minAudio = isHotSwap ? 15 : 50;
+      const minVideo = isHotSwap ? 8 : 30;
+      const maxWaitMs = isHotSwap ? 1500 : 10000;
+      const waitStart = performance.now();
+      const waitSignal = this.currentSourceAbort!.signal;
+
+      while (
+        !waitSignal.aborted &&
+        performance.now() - waitStart < maxWaitMs &&
+        ((!audioProducerDone && audioQueue.length < minAudio) ||
+          (videoSender &&
+            source.videoStream &&
+            !videoProducerDone &&
+            videoQueue.length < minVideo))
+      ) {
+        await delay(10, undefined, { signal: waitSignal }).catch(
+          () => undefined,
+        );
+      }
+
+      if (isHotSwap) {
+        // Re-anchor pacing clock after swap so packets resume smoothly without a catch-up burst
+        const expectedNow =
+          timelineStartedAt + (sentSamples * 1000) / OPUS_CLOCK_RATE;
+        const swapLag = performance.now() - expectedNow;
+        if (swapLag > 40) {
+          timelineStartedAt += swapLag;
+        }
+        console.log(
+          `[WhipMediaPublisher] Hot-swap active (queue=${audioQueue.length}, videoQueue=${videoQueue.length}).`,
+        );
       }
     };
 
-    const audioWorker = runAudioProducer();
-    const videoWorker = runVideoProducer();
-
     console.log('[WhipMediaPublisher] Pre-buffering in-memory audio/video queue...');
-    // Pre-fill memory queue with audio (~1s) and video (~1s) before starting RTP send loop
-    while (
-      !this.abortController.signal.aborted &&
-      ((!audioProducerDone && audioQueue.length < 50) ||
-        (videoSender && !videoProducerDone && videoQueue.length < 30))
-    ) {
-      await delay(10, undefined, { signal: this.abortController.signal });
-    }
+    await activateSource(
+      {
+        audioStream: this.options.audioStream,
+        videoStream: this.options.videoStream,
+        startOffsetSec: this.options.startOffsetSec,
+        cleanup: this.options.cleanup,
+      },
+      false,
+    );
 
     console.log(
       `[WhipMediaPublisher] Starting decoupled real-time send loop (queue=${audioQueue.length}, videoQueue=${videoQueue.length})...`,
@@ -443,8 +573,76 @@ export class WhipMediaPublisher {
 
     try {
       while (!this.abortController.signal.aborted) {
+        if (this.pendingSwap) {
+          const next = this.pendingSwap;
+          this.pendingSwap = undefined;
+          await activateSource(next, true);
+          continue;
+        }
+
         if (audioQueue.length === 0 && audioProducerDone) {
+          if (this.pendingSwap) {
+            const next = this.pendingSwap;
+            this.pendingSwap = undefined;
+            await activateSource(next, true);
+            continue;
+          }
           if (audioProducerError) throw audioProducerError;
+          if (this.options.onSourceEnded) {
+            let resolved = false;
+            let nextSource: WhipMediaSource | null = null;
+            let nextErr: unknown;
+            const nextPromise = this.options
+              .onSourceEnded()
+              .then((res) => {
+                nextSource = res;
+                resolved = true;
+              })
+              .catch((err) => {
+                nextErr = err;
+                resolved = true;
+              });
+
+            // Keep sending 20ms Opus silence packets while waiting for the next source
+            // so WebRTC / SFU never stalls during an uncached track transition.
+            while (!resolved && !this.abortController.signal.aborted) {
+              const dueAt =
+                timelineStartedAt + (sentSamples * 1000) / OPUS_CLOCK_RATE;
+              const waitMs = dueAt - performance.now();
+              if (waitMs < -20) {
+                timelineStartedAt += -waitMs;
+              } else if (waitMs > 2) {
+                await delay(Math.min(waitMs - 1, 20), undefined, {
+                  signal: this.abortController.signal,
+                }).catch(() => undefined);
+              }
+              if (resolved || this.abortController.signal.aborted) break;
+              this.audioTrack.writeRtp(
+                new RtpPacket(
+                  new RtpHeader({
+                    marker: false,
+                    payloadType: 111,
+                    sequenceNumber,
+                    timestamp,
+                    ssrc,
+                  }),
+                  SILENCE_OPUS_PACKET,
+                ),
+              );
+              sequenceNumber = (sequenceNumber + 1) & 0xffff;
+              timestamp = (timestamp + SILENCE_SAMPLES) >>> 0;
+              sentSamples += SILENCE_SAMPLES;
+              this.lastAudioSequenceNumber = sequenceNumber;
+              this.lastAudioTimestamp = timestamp;
+            }
+
+            await nextPromise;
+            if (nextErr) throw nextErr;
+            if (nextSource && !this.abortController.signal.aborted) {
+              await activateSource(nextSource, true);
+              continue;
+            }
+          }
           break; // Normal stream EOF
         }
 
@@ -476,6 +674,13 @@ export class WhipMediaPublisher {
           while (performance.now() < dueAt) {
             // sub-millisecond precision
           }
+        }
+
+        if (this.pendingSwap) {
+          const next = this.pendingSwap;
+          this.pendingSwap = undefined;
+          await activateSource(next, true);
+          continue;
         }
 
         this.audioTrack.writeRtp(
@@ -531,7 +736,10 @@ export class WhipMediaPublisher {
           ) {
             const frame = videoQueue.shift()!;
             if (!keyframeFound) {
-              if (!frame.isKeyframe) continue;
+              if (!frame.isKeyframe) {
+                videoTime += VIDEO_FRAME_DURATION_TIMESTAMP;
+                continue;
+              }
               keyframeFound = true;
             }
 
@@ -582,9 +790,7 @@ export class WhipMediaPublisher {
       throw error;
     } finally {
       this.audioFinished = true;
-      try {
-        await Promise.allSettled([audioWorker, videoWorker]);
-      } catch {}
+      await stopCurrentSource().catch(() => undefined);
     }
   }
 
